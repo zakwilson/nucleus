@@ -325,7 +325,7 @@
 (defn intern-symbol (s:CStr):&Node
   (return (intern-node (symbol-from-cstr s))))
 
-(defn index-of (self:?&Node elem:?&Node):i32
+(defn node-index-of (self:?&Node elem:?&Node):i32
   (when-some (s self)
     (when-some (e elem)
       (dotimes (i (node-len self))
@@ -391,7 +391,7 @@
   (node-push self elem))
 
 (defn contains? (self:&Node elem:&Node):bool
-  (> (index-of self elem) -1))
+  (> (node-index-of self elem) -1))
 
 (defn insert (self:&Node i:usize elem:&Node):void
   (let (at:i32 (unsafe/cast i32 i))

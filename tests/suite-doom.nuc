@@ -461,7 +461,7 @@ struct Row { int cells[EXT_N]; char flags[(1 && 2) + (4 > 3) + !0]; };
     (inc! (((&s 3) 'pos) 'y) 4)
     (printf \"%d %d %d %d %d %zu %zu\\n\" ((aref g-mobjs 2) 'hp) (((aref g-mobjs 1) 'pos) 'x)
             ((m 'pos) 'y) (((aref g-mobjs 0) 'pos) 'x) (((aref g-mobjs 3) 'pos) 'y)
-            (count &s) (index-of &s (&s 2))))
+            (count &s) (slice-index-of &s (&s 2))))
   0)
 "))
         ov:StrView (string-as-view &out))

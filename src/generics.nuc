@@ -4792,14 +4792,14 @@
 ; Drop-ness has a single source of truth. A bare struct (TY-STRUCT) or untagged
 ; union (TY-UNION, also a StructDef) is checked on its registered name; every
 ; non-aggregate kind is never Drop.
-(defn type-conforms-drop (ty:?&Type):i32
+(defn type-conforms-drop (ty:?&Type):bool
   (let (tt:ptr:Type ty
         k:i32 (tt 'kind))
     (when (or (= k TY-STRUCT) (= k TY-UNION))
       (let (sd:?&StructDef (tt 'sdef))
-        (when (= sd null) (return 0))
-        (when (!= (conformance-lookup (sd 'name) (core-proto-key "Drop")) 0) (return 1))))
-    (return 0)))
+        (when (= sd null) (return false))
+        (when (!= (conformance-lookup (sd 'name) (core-proto-key "Drop")) 0) (return true))))
+    (return false)))
 
 ; Stage 13 L2: is `ty` trivially (bitwise) copyable, hence automatically `Clone`?
 ; A primitive (any non-aggregate kind — scalar, pointer, CStr, Err, usize, …) is
@@ -4815,7 +4815,7 @@
         k:i32 (tt 'kind))
     (when (= k TY-TYVAR) (return 0))
     (when (or (= k TY-STRUCT) (= k TY-UNION))
-      (when (!= (type-conforms-drop ty) 0) (return 0)))
+      (when (type-conforms-drop ty) (return 0)))
     (return 1)))
 
 ; Automatic conformance for a blanket protocol (§10.1). `Any` holds for every

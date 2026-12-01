@@ -61,3 +61,15 @@
 ; 0.0 and -0.0 compare equal, as under `=`.
 (defn const-cmp (a:f64 b:f64):i32 (return (if (< a b) -1 (if (> a b) 1 0))))
 (extend f64 ConstOrd)
+
+(defprotocol Int
+  (% (a:Self b:Self):Self))
+
+(macmap ((x) `(extend ~x Int))
+  (i8 ui8 i16 ui16 i32 ui32 i64 ui64))
+
+(defn even? (a:T :where (Int T)):bool
+  (= 0 (% a 2)))
+
+(defn odd? (a:T :where (Int T)):bool
+  (not (even? a)))

@@ -2392,8 +2392,7 @@
     (conj g-loaded-libraries chosen)
     ; A `host-exports?` answer taken before the load describes a process that
     ; no longer exists; the handle (`g-host-lib-loaded`) is still open.
-    (repl-vec-truncate g-host-export-names 0)
-    (repl-vec-truncate g-host-export-answers 0)
+    (clear! g-host-exports)
     ; Prompt chatter; a `--run` program's stderr is its own.
     (when (!= g-interactive 0) (emit stderr "  loaded " chosen "\n"))
     (return "")))

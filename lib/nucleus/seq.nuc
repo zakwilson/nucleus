@@ -7,4 +7,3 @@
 ; to the `invoke` generic) does not depend on protocol conformance — an `invoke`
 ; method works without it. See docs/builtins.md §invoke and examples/callable.nuc.
 (ns nucleus.seq)
-

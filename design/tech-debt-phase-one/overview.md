@@ -20,3 +20,38 @@ The robot added warnings for legacy spellings. Without legacy codebases, they're
 * reject-legacy-marker
 * rd-at-legacy-marker
 
+todo:
+
+* retired-form-message
+
+## Functions to refactor later
+
+* name-edit-distance
+* private-name-message
+* dyn-sig-safety
+* struct-field-idx
+* qq-binder-slot
+
+## Types to change
+
+all compiler-types that are just `ptr`
+
+
+## Move to a dedicated file
+
+* Edit distance and suggest-better
+
+## Protocols to implement
+
+StrView Seq
+
+## Retype functions
+
+* generic-has-receiver-method
+* resolve-map-closure
+* fn-make-invoke-method
+* boxedfn-canonical
+
+## Eliminate arrays
+
+Use vectors most places

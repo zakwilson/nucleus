@@ -42,7 +42,7 @@
     "if" "when" "unless" "and" "or" "not" "_and" "_or"
     "zero?" "null?" "for" "dotimes" "doseq" "doseq-iter"
     "into" "into-iter" "->" "unquote" "unquote-splice"
-    "get" "invoke"))
+    "get" "invoke" "doseq-index"))
 
 (defvar nucleus-accessor-primitives
   ;; Forms that begin with non-word constituents (so `regexp-opt 'symbols'
@@ -91,8 +91,10 @@
     ;; the source convention (e.g. `if'/`when'/`unless' branches, and the
     ;; loop body of `for'/`dotimes'/`doseq'/`doseq-iter'/`into'/`into-iter').
     ("if" . 2) ("when" . 2) ("unless" . 2)
-    ("for" . 2) ("dotimes" . 2) ("doseq" . 2) ("doseq-iter" . 2)
-    ("into" . 2) ("into-iter" . 2))
+    ("for" . 2) ("dotimes" . 2) ("doseq" . 2) ("doseq-iter" . 2) ("doseq-index" . 2)
+    ("into" . 2) ("into-iter" . 2) ("when-some" . 2) ("if-some" . 2)
+    ("macmap" . 2) ("defprotocol" . 2) ("set-fields!" . 2)
+    )
   "Alist of form names to a body indent offset added to the column of the
 form's opening paren.  `let', `with', `match' and `cond' have dedicated
 handling in `nucleus-indent-function'.")

@@ -74,6 +74,6 @@
   (set! (deref (invoke self (as i64 i))) v))
 
 ; The index of an element of this slice, for code that subtracts the base as C does.
-(defn index-of (self:&(Slice T) p:&T):usize
+(defn slice-index-of (self:&(Slice T) p:&T):usize
   (return (unsafe/cast usize (/ (- (unsafe/cast i64 p) (unsafe/cast i64 (field self 'data)))
                                 (as i64 (sizeof T))))))

@@ -23,6 +23,8 @@
 
 (import-use compiler-types)
 
+(import-use nucleus.numeric)
+
 ; ============================================================
 ; Global variables
 ; ============================================================
@@ -692,8 +694,7 @@
 ; host-exports? memo, parallel by index (design/stage20-macros/macro-call-linking.md
 ; §5.2). Interning makes Symbol identity and spelling the same question, so the
 ; membership test is one `icmp` over a set the closure walk asks once per callee.
-(defvar g-host-export-names:&(Vector Symbol) (new (Vector Symbol) g-arena))
-(defvar g-host-export-answers:&(Vector i32) (new (Vector i32) g-arena))
+(defvar g-host-exports:&(HashMap Symbol i32) (new (HashMap Symbol i32) g-arena))
 (defvar g-host-lib-loaded:i32 0)
 
 ; Stage 20 L3 (design/stage20-macros/macro-call-linking.md §5.5): the ir-names a
@@ -1318,7 +1319,7 @@
 
 ; Where `:varargs` sits in a parameter list, or -1.
 (defn varargs-marker-at (params-node:?&Node):i32
-  (index-of params-node ':varargs))
+  (node-index-of params-node ':varargs))
 
 ; ------------------------------------------------------------
 ; Declaration attributes: `:noreturn`, `:returns-twice`
@@ -1448,9 +1449,8 @@
 ; there is no mangling step.) Through LLVM rather than dlsym so the Windows boot
 ; IRs carry no POSIX-only extern — design/stage20-macros/macro-call-linking.md §5.2.
 (defn host-exports? (irn:Symbol):i32
-  (dotimes (i (count g-host-export-names))
-    (when (= (invoke g-host-export-names i) irn)
-      (return (invoke g-host-export-answers i))))
+  (when-some (found (g-host-exports irn))
+             (return found))
   ; LLVMSearchForAddressOfSymbol searches only handles this has opened; without
   ; it the search set is empty and every answer is a silent false negative.
   (when (= g-host-lib-loaded 0)
@@ -1462,8 +1462,7 @@
                       (symbol-intern (strview-drop-bytes (symbol-as-view irn) (as usize 1)))
                       irn)
         ans:i32 (if (= (LLVMSearchForAddressOfSymbol (symbol-as-cstr bare)) null) 0 1))
-    (conj g-host-export-names irn)
-    (conj g-host-export-answers ans)
+    (assoc g-host-exports irn ans)
     (return ans)))
 
 ; The ABI-lowered `declare` for one captured definition, byte for byte as
@@ -2588,8 +2587,8 @@
     (when (= (nn 'kind) NODE-LIST)
       (let (tmp:StrView (new-tmp))
         (emit g-body-stream "  " tmp " = call ptr " (core-link-name "node-list-new") "(i32 " (nn 'line) ")\n")
-        (dotimes (i (node-len nn))
-          (let (e:StrView (emit-quote-tree (node-at nn i)))
+        (doseq (nnn nn)
+          (let (e:StrView (emit-quote-tree nnn))
             (emit g-body-stream "  call void " (core-link-name "node-push") "(ptr " tmp ", ptr " e ")\n")))
         (return tmp)))
     ; NODE-INT / NODE-STR / NODE-FLOAT / NODE-KEYWORD / NODE-CHAR — runtime alloc
@@ -2743,15 +2742,14 @@
   (let (lc:?&Node list
         acc:StrView (new-tmp))
     (emit g-body-stream "  " acc " = call ptr " (core-link-name "node-list-new") "(i32 0)\n")
-    (dotimes (i (node-len lc))
-      (let (elem:?&Node (node-at lc i))
-        (if (and (= level 1) (!= (qq-is-tagged elem 'unquote-splice) 0))
-          (let (inner:?&Node (node-at elem 1)
-                a:&Val (emit-node-at elem 1 scope))
-            (qq-require-node-operand a inner 1 (node-line elem (lc 'line)))
-            (emit g-body-stream "  call void " (core-link-name "node-extend") "(ptr " acc ", ptr " (a 'val) ")\n"))
-          (let (head:&Val (emit-qq-form elem scope level))
-            (emit g-body-stream "  call void " (core-link-name "node-push") "(ptr " acc ", ptr " (head 'val) ")\n")))))
+    (doseq (elem lc)
+      (if (and (= level 1) (!= (qq-is-tagged elem 'unquote-splice) 0))
+        (let (inner:?&Node (node-at elem 1)
+              a:&Val (emit-node-at elem 1 scope))
+          (qq-require-node-operand a inner 1 (node-line elem (lc 'line)))
+          (emit g-body-stream "  call void " (core-link-name "node-extend") "(ptr " acc ", ptr " (a 'val) ")\n"))
+        (let (head:&Val (emit-qq-form elem scope level))
+          (emit g-body-stream "  call void " (core-link-name "node-push") "(ptr " acc ", ptr " (head 'val) ")\n"))))
     (return (alloc-val (ty-ptr-node) acc))))
 
 (defn emit-qq-form (form:?&Node scope:&Scope level:i32):&Val
@@ -3044,8 +3042,8 @@
         ; Match both "_and" (the binary primitive, post-macro-expansion) and "and"
         ; (a raw variadic macro call still unexpanded in a cond/while test slot).
         (when (or (= h "_and") (= h "and"))
-          (dotimes (i (node-len test))
-             (test-true-nonnull (node-at test i) out))
+          (doseq (t test)
+             (test-true-nonnull t out))
           (return))
         (when (= h "not")
           (when (= (node-len test) 2)
@@ -3074,8 +3072,8 @@
         ; Match both "_or" (the binary primitive, post-macro-expansion) and "or"
         ; (a raw variadic macro call still unexpanded in a cond/while test slot).
         (when (or (= h "_or") (= h "or"))
-          (dotimes (i (node-len test))
-            (test-false-nonnull (node-at test i) out))
+          (doseq (t test)
+            (test-false-nonnull t out))
           (return))
         (when (= h "not")
           (when (= (node-len test) 2)
@@ -3584,25 +3582,23 @@
 ; *stdlib* file the user cannot add to their project by editing an import, so
 ; naming it would be advice they cannot act on.)
 (defn unreachable-definer-file (name:Symbol want-type:i32):Symbol
-  (let (scanned:ptr null)
-    (let (own-dir:Symbol (source-file-dir))
-      (when (not (symbol-none? own-dir))
-        (set! scanned (import-list-push scanned own-dir))
-        (let (hit:Symbol (scan-dir-for-definer own-dir name want-type))
-          (when (not (symbol-none? hit)) (return hit)))))
+  (let (scanned:ptr null
+        own-dir:Symbol (source-file-dir))
+    (when (not (symbol-none? own-dir))
+      (set! scanned (import-list-push scanned own-dir))
+      (let (hit:Symbol (scan-dir-for-definer own-dir name want-type))
+        (when (not (symbol-none? hit)) (return hit))))
     (dotimes (k 2)
       (let (d:Symbol (symbol-intern (if (= k 0) "lib" "lib/nucleus")))
         (when (= (import-list-has scanned d) 0)
           (set! scanned (import-list-push scanned d))
           (let (hit:Symbol (scan-dir-for-definer d name want-type))
             (when (not (symbol-none? hit)) (return hit))))))
-    (do
-      (dotimes (j (unsafe/cast i32 (count g-include-paths)))
-        (let (dir:Symbol (invoke g-include-paths j:usize))
-          (when (= (import-list-has scanned dir) 0)
-            (set! scanned (import-list-push scanned dir))
-            (let (hit:Symbol (scan-dir-for-definer dir name want-type))
-              (when (not (symbol-none? hit)) (return hit))))))))
+    (doseq (dir g-include-paths)
+      (when (= (import-list-has scanned dir) 0)
+        (set! scanned (import-list-push scanned dir))
+        (let (hit:Symbol (scan-dir-for-definer dir name want-type))
+          (when (not (symbol-none? hit)) (return hit))))))
   (return (symbol-none)))
 
 ; The `note:` line naming the file, appended to the primary message by every
@@ -3705,9 +3701,8 @@
 (defn cheader-skip-note (fname:Symbol):?StrView
   (when (= g-cheader-skipped null) (return (none)))
   (let (tbl:&(Vector &CheaderSkip) (unsafe/cast &(Vector &CheaderSkip) g-cheader-skipped))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&CheaderSkip (invoke tbl i:usize))
-        (when (= (e 'name) fname) (return (some (symbol-as-view (e 'note))))))))
+    (doseq (e tbl)
+      (when (= (e 'name) fname) (return (some (symbol-as-view (e 'note)))))))
   (return (none)))
 
 ; The qualifier is in scope nowhere in this file. Not a reachability failure:
@@ -3734,21 +3729,15 @@
 ; the spelling can never be shadowed and this exact answer always reaches the
 ; user — the shape Stage 14 gave retired `cast` / `ptr+`.
 (defn retired-form-message (name:Symbol):?StrView
-  (when (= name ".")
-    (return (some "'.' was retired in Stage 16: use 'field' -- (field p 'f), or head position (p 'f)")))
-  (when (= name "_get")
-    (return (some "'_get' was retired: use 'field' -- (field p 'f), or head position (p 'f)")))
-  (when (= name ".&")
-    (return (some "'.&' was retired in Stage 16: use the 2-argument 'ref' -- (ref p 'field)")))
-  (when (= name "addr-of")
-    (return (some "'addr-of' was retired: write &x, or (ref x) / (ref p 'field)")))
-  (when (= name ".set!")
-    (return (some "'.set!' was retired in Stage 16: set! takes a place -- (set! (p 'field) v)")))
-  (when (= name "ptr-set!")
-    (return (some "'ptr-set!' was retired in Stage 16: set! takes a place -- (set! (deref p) v)")))
-  (when (= name "aset!")
-    (return (some "'aset!' was retired in Stage 16: set! takes a place -- (set! (aref a i) v)")))
-  (return (none)))
+  (case name
+        "."        (return (some "'.' was retired in Stage 16: use 'field' -- (field p 'f), or head position (p 'f)"))
+        "_get"     (return (some "'_get' was retired: use 'field' -- (field p 'f), or head position (p 'f)"))
+        ".&"       (return (some "'.&' was retired in Stage 16: use the 2-argument 'ref' -- (ref p 'field)"))
+        "addr-of"  (return (some "'addr-of' was retired: write &x, or (ref x) / (ref p 'field)"))
+        ".set!"    (return (some "'.set!' was retired in Stage 16: set! takes a place -- (set! (p 'field) v)"))
+        "ptr-set!" (return (some "'ptr-set!' was retired in Stage 16: set! takes a place -- (set! (deref p) v)"))
+        "aset!"    (return (some "'aset!' was retired in Stage 16: set! takes a place -- (set! (aref a i) v)"))
+        (return (none))))
 
 ; A qualified spelling whose key names another namespace's private definition.
 ; A bare one is asked of each namespace this file flattened.
@@ -3902,9 +3891,8 @@
           ns2:Symbol (symbol-none)
           sp1:StrView ""
           sp2:StrView "")
-      (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (as &Method (invoke (gg 'methods) i:usize))
-              mns:Symbol (m 'src-ns))
+      (doseq (m (gg 'methods))
+        (let (mns:Symbol (m 'src-ns))
           (when (and (not (symbol-none? mns)) (= (ns-reachable-bare mns) 0))
             (let (fresh:i32 1)
               (when (= ns1 mns) (set! fresh 0))
@@ -3971,13 +3959,12 @@
 ; The `g-globals` counterpart (`defvar`, `defconst`, enum members). Error path only.
 (defn global-in-other-namespace-message (verb:StrView name:Symbol):?StrView
   (when (or (= g-ns-declared 0) (!= (qualifier-len name) 0)) (return (none)))
-  (let (sc:&Scope (unsafe/cast &Scope g-globals))
-    (dotimes (i (sc 'len))
-      (let (sym:&Sym (as &Sym (unsafe/ptr+ (unsafe/cast &Sym (sc 'syms)) i)))
-        (when (and (= (sym 'sym-private) 0) (type-key-named? (sym 'name) name)
-                   (core-or-real-ns? (key-namespace (sym 'name)))
-                   (symbol-none? (binding-usable-spelling BK-GLOBAL (as ptr sym) name)))
-          (return (type-elsewhere-message verb name name BK-GLOBAL (as ptr sym) (sym 'name)))))))
+  (dotimes (i (g-globals 'len))
+    (let (sym:&Sym (as &Sym (unsafe/ptr+ (unsafe/cast &Sym (g-globals 'syms)) i)))
+      (when (and (= (sym 'sym-private) 0) (type-key-named? (sym 'name) name)
+                 (core-or-real-ns? (key-namespace (sym 'name)))
+                 (symbol-none? (binding-usable-spelling BK-GLOBAL (as ptr sym) name)))
+        (return (type-elsewhere-message verb name name BK-GLOBAL (as ptr sym) (sym 'name))))))
   (return (none)))
 
 ; A namespace a source file declared, not a file-private `#pN` key space.
@@ -4413,12 +4400,13 @@
 ; Does `n` write `name` or take its address, as written?
 (defn node-assigns? (n:?&Node name:Symbol):bool
   (when (!= (node-kind n) NODE-LIST) (return false))
+  (when (= n null) (return false))
   (when (and (or (node-sym-is? (node-at n 0) "set!") (node-sym-is? (node-at n 0) "inc!")
                  (node-sym-is? (node-at n 0) "dec!") (node-sym-is? (node-at n 0) "ref"))
              (node-sym-is? (node-at n 1) (symbol-as-view name)))
     (return true))
-  (dotimes (i (node-len n))
-    (when (node-assigns? (node-at n i) name) (return true)))
+  (doseq (node n)
+    (when (node-assigns? node name) (return true)))
   (return false))
 
 (defn float-width (t:(ptr Type)):i32
@@ -5633,23 +5621,23 @@
   (import-edge-record g-source-path path)
   (when (= g-file-imports null)
     (set! g-file-imports (new ImportVec g-arena)))
-  (let (tbl:&ImportVec (unsafe/cast &ImportVec g-file-imports))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&ImportBind (invoke tbl i:usize))
+  (when-some (tbl  g-file-imports)
+    (doseq (e tbl)
         ; Stage 15 B3′: the dedup compares CONTENT, not pointers. B1 could get
         ; away with identity because `do-import` was the only writer and reached
         ; each form once; `prescan-file-imports` now records the same form
         ; earlier, and `resolve-import` is documented to hand back a fresh buffer
-        ; per call — so an identity dedup would stack a duplicate per import.
-        (when (and (= (e 'prefix) prefix) (= (e 'path) path))
+               ; per call — so an identity dedup would stack a duplicate per import.
+
+      (when (and (= (e 'prefix) prefix) (= (e 'path) path))
           ; `private` is read from a TRANSIENT global (`g-import-include-private`,
           ; set only around `unsafe/import-private`'s own `do-import` call), so
           ; the prescan records the bind with it OFF and emission arrives later
-          ; with it ON. Upgrade rather than ignore, or a private prefixed import
-          ; loses its permission to the earlier record.
-          (when (!= g-import-include-private 0) (set! (e 'private) 1))
-          (when (= bind-none 0) (set! (e 'bind-none) 0))
-          (return))))
+                   ; with it ON. Upgrade rather than ignore, or a private prefixed import
+                 ; loses its permission to the earlier record.
+        (when (!= g-import-include-private 0) (set! (e 'private) 1))
+        (when (= bind-none 0) (set! (e 'bind-none) 0))
+        (return)))
     (let (rec:&ImportBind (new ImportBind g-arena))
       (set-fields! rec
                    'prefix    prefix
@@ -5676,12 +5664,11 @@
   (when (= g-file-imports null) (return ""))
   (let (out:StrView ""
         tbl:&ImportVec (unsafe/cast &ImportVec g-file-imports))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&ImportBind (invoke tbl i:usize))
-        (when (not (symbol-none? (e 'prefix)))
-          (if (str-empty? &out)
-            (set! out (symbol-as-view (e 'prefix)))
-            (set! out (fstr out ", " (e 'prefix)))))))
+    (doseq (e tbl)
+      (when (not (symbol-none? (e 'prefix)))
+        (if (str-empty? &out)
+          (set! out (symbol-as-view (e 'prefix)))
+          (set! out (fstr out ", " (e 'prefix))))))
     (return out)))
 
 ; ============================================================
@@ -5729,9 +5716,8 @@
   (when (= g-file-ns null) (return null))
   (when (symbol-none? path) (return null))
   (let (tbl:&FileNsVec (unsafe/cast &FileNsVec g-file-ns))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&FileNs (invoke tbl i:usize))
-        (when (= (e 'path) path) (return (as ptr e))))))
+    (doseq (e tbl)
+      (when (= (e 'path) path) (return (as ptr e)))))
   (return null))
 
 ; Record (or re-record) a file's namespace. Called from `emit-ns` only, so a
@@ -5783,11 +5769,10 @@
 (defn file-prefix-path (spelling:Symbol n:usize):Symbol
   (when (= g-file-imports null) (return (symbol-none)))
   (let (tbl:&ImportVec (unsafe/cast &ImportVec g-file-imports))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&ImportBind (invoke tbl i:usize))
-        (when (and (not (symbol-none? (e 'prefix)))
-                   (!= (qualifier-eq spelling (symbol-as-view (e 'prefix)) n) 0))
-          (return (e 'path))))))
+    (doseq (e tbl)
+      (when (and (not (symbol-none? (e 'prefix)))
+                 (!= (qualifier-eq spelling (symbol-as-view (e 'prefix)) n) 0))
+        (return (e 'path)))))
   (return (symbol-none)))
 
 ; The file this file bound `spelling`'s qualifier to as a PRIVATE prefix — i.e.
@@ -5796,11 +5781,10 @@
 (defn file-prefix-private-path (spelling:Symbol n:usize):Symbol
   (when (= g-file-imports null) (return (symbol-none)))
   (let (tbl:&ImportVec (unsafe/cast &ImportVec g-file-imports))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&ImportBind (invoke tbl i:usize))
-        (when (and (not (symbol-none? (e 'prefix))) (!= (e 'private) 0)
-                   (!= (qualifier-eq spelling (symbol-as-view (e 'prefix)) n) 0))
-          (return (e 'path))))))
+    (doseq (e tbl)
+      (when (and (not (symbol-none? (e 'prefix))) (!= (e 'private) 0)
+                 (!= (qualifier-eq spelling (symbol-as-view (e 'prefix)) n) 0))
+        (return (e 'path)))))
   (return (symbol-none)))
 
 ; How many import forms this file wrote — the iteration bound for the flattened
@@ -5850,11 +5834,10 @@
 (defn file-prefix-for-ns (ns:Symbol):Symbol
   (when (= g-file-imports null) (return (symbol-none)))
   (let (tbl:&ImportVec (unsafe/cast &ImportVec g-file-imports))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&ImportBind (invoke tbl i:usize))
-        (when (not (symbol-none? (e 'prefix)))
-          (when (= (import-path-ns (e 'path)) ns)
-            (return (e 'prefix)))))))
+    (doseq (e tbl)
+      (when (not (symbol-none? (e 'prefix)))
+        (when (= (import-path-ns (e 'path)) ns)
+          (return (e 'prefix))))))
   (return (symbol-none)))
 
 ; Does this file flatten a namespace spelled by `spelling`'s qualifier?
@@ -6388,11 +6371,10 @@
   (when (= g-ns-prefix-table null)
     (set! g-ns-prefix-table (new (Vector &NsPrefixEntry) g-arena)))
   (let (tbl:&(Vector &NsPrefixEntry) (unsafe/cast &(Vector &NsPrefixEntry) g-ns-prefix-table))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&NsPrefixEntry (invoke tbl i:usize))
-        (when (= (e 'ns) ns)
-          (set! (e 'prefix) prefix)
-          (return))))
+    (doseq (e tbl)
+      (when (= (e 'ns) ns)
+        (set! (e 'prefix) prefix)
+        (return)))
     (let (rec:&NsPrefixEntry (new NsPrefixEntry g-arena))
       (set! (rec 'ns) ns)
       (set! (rec 'prefix) prefix)
@@ -6403,9 +6385,8 @@
 (defn ns-ir-prefix-get (ns:Symbol):Symbol
   (when (= g-ns-prefix-table null) (return (symbol-none)))
   (let (tbl:&(Vector &NsPrefixEntry) (unsafe/cast &(Vector &NsPrefixEntry) g-ns-prefix-table))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&NsPrefixEntry (invoke tbl i:usize))
-        (when (= (e 'ns) ns) (return (e 'prefix))))))
+    (doseq (e tbl)
+      (when (= (e 'ns) ns) (return (e 'prefix)))))
   (return (symbol-none)))
 
 ; Stage 14 AVR-5 (design/stage14/avr-targets.md §5 AVR-5): record LLVM string
@@ -6436,10 +6417,9 @@
 (defn emit-fn-attrs-for (fname:Symbol):void
   (when (= g-fn-attr-table null) (return))
   (let (tbl:&(Vector &FnAttrEntry) (unsafe/cast &(Vector &FnAttrEntry) g-fn-attr-table))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&FnAttrEntry (invoke tbl i:usize))
-        (when (= (e 'name) fname)
-          (emit g-out " \"" (e 'attr) "\""))))))
+    (doseq (e tbl)
+      (when (= (e 'name) fname)
+        (emit g-out " \"" (e 'attr) "\"")))))
 
 ; The effective ir-prefix for namespace `ns` (decision 7):
 ;   - `user`            → empty string (bare ir-names; the byte-identical hatch);
@@ -6647,7 +6627,8 @@
 (defn fn-link-sig (ret:?&Type param-types:ptr nparams:i32 variadic:bool):Symbol
   (let (acc:StrView (fstr (type-to-ir ret) " ("))
     (dotimes (i nparams)
-      (set! acc (fstr acc (if (> i 0) ", " "") (type-to-ir (as ?&Type (aref (unsafe/cast &ptr param-types) i))))))
+      (set! acc (fstr acc (if (> i 0) ", " "")
+                      (type-to-ir (as ?&Type (aref (unsafe/cast &ptr param-types) i))))))
     (when variadic (set! acc (fstr acc (if (> nparams 0) ", ..." "..."))))
     (return (symbol-intern (fstr acc ")")))))
 
@@ -6754,9 +6735,8 @@
   (when (= g-priv-files null)
     (set! g-priv-files (new (Vector &PrivFile) g-arena)))
   (let (tbl:&(Vector &PrivFile) (unsafe/cast &(Vector &PrivFile) g-priv-files))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (pf:&PrivFile (invoke tbl i:usize))
-        (when (= (pf 'path) path) (return pf))))
+    (doseq (pf tbl)
+      (when (= (pf 'path) path) (return pf)))
     (let (n:i32 (+ (unsafe/cast i32 (count tbl)) 1)
           base:Symbol (path-basename-token (symbol-as-view path))
           pf:&PrivFile (new PrivFile g-arena))
@@ -6780,9 +6760,8 @@
 (defn priv-ns-of-path (path:Symbol):?Symbol
   (when (= g-priv-files null) (return (none)))
   (let (tbl:&(Vector &PrivFile) (unsafe/cast &(Vector &PrivFile) g-priv-files))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (pf:&PrivFile (invoke tbl i:usize))
-        (when (= (pf 'path) path) (return (some (pf 'ns)))))))
+    (doseq (pf tbl)
+      (when (= (pf 'path) path) (return (some (pf 'ns))))))
   (return (none)))
 
 ; The file component of `path`, without directories or extension, sanitized to a
@@ -6821,9 +6800,8 @@
   (when (= g-priv-cache-path g-source-path) (return (as ptr g-priv-cache)))
   (let (tbl:&(Vector &PrivFile) (unsafe/cast &(Vector &PrivFile) g-priv-files)
         r:ptr null)
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (pf:&PrivFile (invoke tbl i:usize))
-        (when (= (pf 'path) g-source-path) (set! r (as ptr pf)))))
+    (doseq (pf tbl)
+      (when (= (pf 'path) g-source-path) (set! r (as ptr pf))))
     (set! g-priv-cache-path g-source-path)
     (set! g-priv-cache (unsafe/cast (ptr PrivFile) r))
     (return r)))
@@ -6848,9 +6826,8 @@
     ; genuinely namespaced name) is left alone.
     (when (symbol-contains-byte name 47) (return name))
     (let (p:&PrivFile (unsafe/cast &PrivFile pf))
-      (dotimes (i (unsafe/cast i32 (count (p 'names))))
-        (let (pn:&PrivName (invoke (p 'names) i:usize))
-          (when (= (pn 'bare) name) (return (pn 'key)))))
+      (doseq (pn (p 'names))
+        (when (= (pn 'bare) name) (return (pn 'key))))
       (let (pn:&PrivName (new PrivName g-arena))
         (set! (pn 'bare) name)
         (set! (pn 'key) (symbol-intern (fstr (p 'ns) "/" name)))
@@ -6864,11 +6841,9 @@
 (defn priv-key-use (name:Symbol):Symbol
   (let (pf:?&PrivFile (priv-file-current))
     (when (= pf null) (return name))
-    (let (p:&PrivFile (unsafe/cast &PrivFile pf))
-      (dotimes (i (unsafe/cast i32 (count (p 'names))))
-        (let (pn:&PrivName (invoke (p 'names) i:usize))
-          (when (= (pn 'bare) name) (return (pn 'key)))))
-      (return name))))
+    (doseq (pn (pf 'names))
+      (when (= (pn 'bare) name) (return (pn 'key))))
+    (return name)))
 
 ; The IR base symbol for a definer's own name: `ns-ir-base`, except that a
 ; private definer in `user` composes its file's synthetic prefix instead, so
@@ -6892,11 +6867,12 @@
             "' is a tagged union — eliminate with (match ...), construct with (Type arm ...) or an arm constructor; raw access requires an explicit cast"))))
 
 (defn struct-field-index (sd:?&StructDef fname:Symbol):i32
-  (let (sdd:(ptr StructDef) sd)
-    (dotimes (i (sdd 'num-fields))
-      (when (= ((field-at (sdd 'fields) i) 'name) fname)
-        (return i)))
-    (return -1)))
+  (when-some (sdd sd)
+    (when-some (fields (sdd 'fields))
+      (doseq-index (i f fields)
+        (when (= (f 'name) fname)
+          (return i)))))
+  (return -1))
 
 ; Stage 16 FR-1: the resolved form of the same question, for the sites that go on
 ; to EMIT the access. `struct-field-index` keeps its signature for the majority
@@ -6964,8 +6940,8 @@
   (let (sd:&StructDef (macro-struct-arg "struct-fields" t)
         line:i32 (node-line t (ct-fault-call-line))
         out:&Node (node-list-new line))
-    (dotimes (i (sd 'num-fields))
-      (let (f:&Field (field-at (sd 'fields) i))
+    (when-some (fields (sd 'fields))
+      (doseq (f fields)
         (when (!= (field-name-anon (f 'name)) 0)
           (die-at line (fstr "struct-fields: " (sdef-display sd) " has an anonymous member")))
         (when (!= (f 'bit-width) 0)
@@ -7052,8 +7028,8 @@
 (defn anon-field-ref (sd:?&StructDef fname:Symbol out-n:&i32):?&FieldRef
   (let (sdd:(ptr StructDef) sd
         found:?&FieldRef null)
-    (dotimes (i (sdd 'num-fields))
-      (let (f:&Field (field-at (sdd 'fields) i))
+    (when-some (fields (sdd 'fields))
+      (doseq-index (i f fields)
         (when (!= (field-name-anon (f 'name)) 0)
           (let (it:&Type (unsafe/cast &Type (f 'type)))
             (when (or (= (it 'kind) TY-STRUCT) (= (it 'kind) TY-UNION))
@@ -7543,33 +7519,31 @@
     ; tier 0: exact concrete (METHOD-USER) match.
     (dotimes (pass 2)
       (when (= found null)
-        (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-          (let (m:&Method (invoke (gg 'methods) i:usize))
-            (when (and (= (m 'kind) METHOD-USER)
-                       (= (m 'num-params) nargs)
-                       (!= (cond (= pass 0) (params-key-eq (m 'param-types) argtypes nargs)
-                                 (= (m 'origin-template) null) (params-type-eq (m 'param-types) argtypes nargs)
-                                 true 0) 0))
-              (set! found m))))))
+        (doseq (m (gg 'methods))
+          (when (and (= (m 'kind) METHOD-USER)
+                     (= (m 'num-params) nargs)
+                     (!= (cond (= pass 0) (params-key-eq (m 'param-types) argtypes nargs)
+                               (= (m 'origin-template) null) (params-type-eq (m 'param-types) argtypes nargs)
+                               true 0) 0))
+            (set! found m)))))
     (when (!= found null) (return found))
     ; tier 1: bounded-generic templates — bind the tyvars then check :where.
     (let (cand:ptr null
           cand-bound:ptr null
           ncand:i32 0
           bsaved:BindCall (bind-call-arm (gg 'name) line))
-      (dotimes (j (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (invoke (gg 'methods) j:usize))
-          (when (= (m 'kind) METHOD-GENERIC)
-            (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
+      (doseq (m (gg 'methods))
+        (when (= (m 'kind) METHOD-GENERIC)
+          (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
               ; Stage 15 W9 defect 12 (found by the new arity check): this call
               ; was missing its trailing `arg-nodes` argument, so the callee read
               ; an uninitialized register as the argument-node array. This
               ; resolver has no argument nodes to offer — it types from
               ; `argtypes` alone — so the honest value is null, which
               ; generic-method-bind's literal-spotting path already guards.
-              (when (!= (generic-method-bind m argtypes nargs bound null null) 0)
-                (when (!= (generic-constraints-ok m bound line) 0)
-                  (do (set! cand m) (set! cand-bound bound) (inc! ncand))))))))
+            (when (!= (generic-method-bind m argtypes nargs bound null null) 0)
+              (when (!= (generic-constraints-ok m bound line) 0)
+                (do (set! cand m) (set! cand-bound bound) (inc! ncand)))))))
       (set! g-bind-call bsaved)
       (when (> ncand 1)
         (die-at line (fstr "ambiguous generic match for '" (gg 'name) "'")))
@@ -7589,8 +7563,8 @@
 (defn generic-has-receiver-method (g:?&Generic ct:?&Type):i32
   (when (= g null) (return 0))
   (let (gg:?&Generic g)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (when (method-takes-receiver? (invoke (gg 'methods) i:usize) ct) (return 1)))
+    (doseq (m (gg 'methods))
+      (when (method-takes-receiver? m ct) (return 1)))
     (return 0)))
 
 (defn method-takes-receiver? (m:&Method ct:?&Type):bool
@@ -7606,11 +7580,10 @@
   (let (hidden:Symbol (symbol-none))
     (when (= g null) (return hidden))
     (let (gg:?&Generic g)
-      (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (invoke (gg 'methods) i:usize))
-          (when (method-takes-receiver? m ct)
-            (when (!= (method-visible-as m (symbol-none)) 0) (return (symbol-none)))
-            (when (symbol-none? hidden) (set! hidden (m 'src-ns)))))))
+      (doseq (m (gg 'methods))
+        (when (method-takes-receiver? m ct)
+          (when (!= (method-visible-as m (symbol-none)) 0) (return (symbol-none)))
+          (when (symbol-none? hidden) (set! hidden (m 'src-ns))))))
     (return hidden)))
 
 ; For `(v i)` on a by-value struct whose `invoke` takes it only by reference:
@@ -7678,11 +7651,11 @@
                            "'; rename the local to call the function"))))))
 
 (defn emit-invoke-with-callee (n:(ptr Node) scope:&Scope callee-val:&Val arg-start:i32 nargs:i32):&Val
-  (let (cv:&Val callee-val
-        line:i32 (n 'line)
-        total:i32 (+ nargs 1)
-        args:ptr (arena-alloc (* (as i64 (+ total 1)) (sizeof Val)))
-        argtypes:ptr (arena-alloc (* (as i64 (+ total 1)) (ptr-bytes)))
+  (let (cv:&Val       callee-val
+        line:i32      (n 'line)
+        total:i32     (+ nargs 1)
+        args:ptr      (arena-alloc (* (as i64 (+ total 1)) (sizeof Val)))
+        argtypes:ptr  (arena-alloc (* (as i64 (+ total 1)) (ptr-bytes)))
         arg-nodes:ptr (arena-alloc (* (as i64 (+ total 1)) (ptr-bytes))))
     ; Stage 13 TE-4: a BoxedFn callee dispatches through its vtable invoke slot,
     ; not the `invoke` generic (no method has the box as receiver). Inert otherwise.
@@ -7696,7 +7669,7 @@
             (if (and (!= h null) (= (h 'kind) NODE-SYM)) (as ptr h) null)))
     (dotimes (i nargs)
       (let (anode:?&Node (node-at n (+ arg-start i))
-                      v:&Val (emit-node anode scope))
+            v:&Val       (emit-node anode scope))
         (memcpy (unsafe/ptr+ (unsafe/cast &Val args) (+ i 1)) v (sizeof Val))
         (set! (aref (unsafe/cast &ptr argtypes) (+ i 1)) (v 'type))
         (set! (aref (unsafe/cast &ptr arg-nodes) (+ i 1)) (arg-literal-node anode scope))))
@@ -9104,10 +9077,9 @@
 ; emits that switch, a with-managed union with Drop-conforming arms is
 ; rejected unless the union itself conforms to Drop (the manual tag switch).
 (defn union-drop-arm (ud:?&UnionDef):Symbol
-  (let (udd:(ptr UnionDef) ud)
-    (dotimes (i (udd 'num-arms))
-      (let (arm:&Arm (invoke (udd 'arms) i:usize)
-            nf:i32 (arm 'nfields)
+  (when-some (udd ud)
+    (doseq (arm (udd 'arms))
+      (let (nf:i32     (arm 'nfields)
             ftypes:ptr (arm 'ftypes))
         (dotimes (j nf)
           (let (ft:(ptr Type) (aref (unsafe/cast &ptr ftypes) j))
@@ -9172,9 +9144,10 @@
 ; Add a lambda form's own parameter names to `bound`, returning the extended
 ; list. `params` is the parameter list node (index 1 of an fn/vfn/mfn/cfn form).
 (defn fn-bind-param-names (params:?&Node bound:?&Node):?&Node
+  (when (= params null) (return none))
   (let (acc:ptr bound)
-    (dotimes (i (node-len params))
-      (let (pn:Symbol (node-binding-name (node-at params i)))
+    (doseq (node params)
+      (let (pn:Symbol (node-binding-name node))
         (when (not (symbol-none? pn)) (set! acc (import-list-push acc pn)))))
     (return acc)))
 
@@ -9183,10 +9156,9 @@
 ; the exception: its index-1 operand is the allocator and the param list is at
 ; index 2 — handled at the call site.
 (defn fn-is-lambda-head (head:Symbol):i32
-  (when (= head "fn") (return 1))
-  (when (= head "vfn") (return 1))
-  (when (= head "mfn") (return 1))
-  (return 0))
+  (case head
+        (:or "fn" "vfn" "mfn") 1
+        0))
 
 ; Free-variable / capture walker. Descends `node` and, for every symbol that is
 ; a free variable reference resolving to an *enclosing runtime local* (a let/with
@@ -9243,8 +9215,8 @@
     (let (hd:&Node (unsafe/cast &Node (node-at node 0)))
       ; A non-symbol head (e.g. ((mk) 3)) — walk every element generically.
       (when (or (= (as ptr hd) null) (!= (hd 'kind) NODE-SYM))
-        (dotimes (i (node-len node))
-          (fn-capture-walk (node-at node i) scope bound cap-box line))
+        (doseq (n node)
+          (fn-capture-walk n scope bound cap-box line))
         (return))
       (let (h:Symbol (hd 's))
         ; Quoted data: the symbols inside are not variable references.
@@ -9482,41 +9454,40 @@
 (defn member-place-cell (recv:ptr sel:ptr line:i32):ptr
   (return (node-list2 recv sel line)))
 
-(defn fn-rewrite-captures (node:?&Node caps:?&Node bound:?&Node self-sym:?&Node line:i32 mode:i32):ptr
+(defn fn-rewrite-captures (node:?&Node caps:?&Node bound:?&Node self-sym:?&Node line:i32 mode:i32):?&Node
   (when (= node null) (return null))
-  (let (nn:?&Node node)
-    ; A bare symbol: rewrite to (field self 'name) iff it is a (non-shadowed) capture.
-    (when (= (nn 'kind) NODE-SYM)
-      (let (name:Symbol (symbol-none)
-            ti:Symbol (symbol-none))
-        (split-typed (nn 's) (as &Symbol &name) (as &Symbol &ti))
-        (when (symbol-none? name) (return node))
-        (when (!= (fn-bound-has bound name) 0) (return node))
-        (when (and (symbol-none? ti) (!= (fn-bound-has caps name) 0))
+  ; A bare symbol: rewrite to (field self 'name) iff it is a (non-shadowed) capture.
+  (when (= (node 'kind) NODE-SYM)
+    (let (name:Symbol (symbol-none)
+          ti:Symbol (symbol-none))
+      (split-typed (node 's) (as &Symbol &name) (as &Symbol &ti))
+      (when (symbol-none? name) (return node))
+      (when (!= (fn-bound-has bound name) 0) (return node))
+      (when (and (symbol-none? ti) (!= (fn-bound-has caps name) 0))
           ; A capture reference rewrites to a field access on `self`. mode 2
           ; (cfn): the env field holds a POINTER into the captured local, so a
           ; value use reads through it — (deref (field self 'name)). mode 0/1
-          ; (vfn/mfn): the field holds the value — (field self 'name).
-          (if (= mode 2)
-            (let (field-access:ptr
-                    (node-list3 (intern-node (symbol-intern "field"))
-                      self-sym
-                      (quoted-selector (as ptr (intern-node name)) line) line))
-              (return (node-list2 (intern-node (symbol-intern "deref"))
-                        field-access line)))
-            (return (node-list3 (intern-node (symbol-intern "field"))
-                      self-sym
-                      (quoted-selector (as ptr (intern-node name)) line) line)))))
-      (return node))
-    (when (!= (nn 'kind) NODE-LIST) (return node))
-    (let (hd:&Node (unsafe/cast &Node (node-at node 0)))
+        ; (vfn/mfn): the field holds the value — (field self 'name).
+        (if (= mode 2)
+          (let (field-access:ptr
+                  (node-list3 (intern-node (symbol-intern "field"))
+                              self-sym
+                              (quoted-selector (as ptr (intern-node name)) line) line))
+            (return (node-list2 (intern-node (symbol-intern "deref"))
+                                field-access line)))
+          (return (node-list3 (intern-node (symbol-intern "field"))
+                              self-sym
+                              (quoted-selector (as ptr (intern-node name)) line) line)))))
+    (return node))
+  (when (!= (node 'kind) NODE-LIST) (return node))
+  (let (hd:&Node (unsafe/cast &Node (node-at node 0)))
       ; Non-symbol head — rewrite every element.
-      (when (or (= (as ptr hd) null) (!= (hd 'kind) NODE-SYM))
-        (return (fn-rewrite-list node 0 caps bound self-sym line mode)))
-      (let (h:Symbol (hd 's))
+    (when (or (= (as ptr hd) null) (!= (hd 'kind) NODE-SYM))
+      (return (fn-rewrite-list node 0 caps bound self-sym line mode)))
+    (let (h:Symbol (hd 's))
         ; Quoted data is opaque.
-        (when (or (= h "quote") (= h "quasiquote"))
-          (return node))
+      (when (or (= h "quote") (= h "quasiquote"))
+        (return node))
         ; `&cap` takes the address of the by-value local. Inside the closure that
         ; local lives as an env field. mode 0/1 (vfn/mfn): the address is
         ; `(ref self 'cap)` (the field's address); `&(cap 'f)` takes the generic
@@ -9524,22 +9495,22 @@
         ; ALREADY holds the captured local's address, so `&cap` == `(field self
         ; 'cap)` (no extra indirection). A non-capture / shadowed operand keeps
         ; the ordinary `ref`.
-        (when (and (= h "ref") (= (node-len node) 2))
-          (let (opnode:&Node (unsafe/cast &Node (node-at node 1)))
-            (when (= (opnode 'kind) NODE-SYM)
-              (let (oname:Symbol (symbol-none)
-                    oti:Symbol (symbol-none))
-                (split-typed (opnode 's) (as &Symbol &oname) (as &Symbol &oti))
-                (when (and (not (symbol-none? oname))
-                           (= (fn-bound-has bound oname) 0)
-                           (!= (fn-bound-has caps oname) 0))
-                  (if (= mode 2)
-                    (return (node-list3 (intern-node (symbol-intern "field"))
-                              self-sym
-                              (quoted-selector (as ptr (intern-node oname)) line) line))
-                    (return (node-list3 (intern-node (symbol-intern "ref"))
-                              self-sym
-                              (quoted-selector (as ptr (intern-node oname)) line) line))))))))
+      (when (and (= h "ref") (= (node-len node) 2))
+        (let (opnode:&Node (unsafe/cast &Node (node-at node 1)))
+          (when (= (opnode 'kind) NODE-SYM)
+            (let (oname:Symbol (symbol-none)
+                  oti:Symbol (symbol-none))
+              (split-typed (opnode 's) (as &Symbol &oname) (as &Symbol &oti))
+              (when (and (not (symbol-none? oname))
+                         (= (fn-bound-has bound oname) 0)
+                         (!= (fn-bound-has caps oname) 0))
+                (if (= mode 2)
+                  (return (node-list3 (intern-node (symbol-intern "field"))
+                                      self-sym
+                                      (quoted-selector (as ptr (intern-node oname)) line) line))
+                  (return (node-list3 (intern-node (symbol-intern "ref"))
+                                      self-sym
+                                      (quoted-selector (as ptr (intern-node oname)) line) line))))))))
         ; set! on a captured name: rewrite to a field store so that mutations
         ; of the capture persist across invoke calls (mode 0/1) or write back
         ; through the captured pointer (mode 2 cfn).
@@ -9547,70 +9518,74 @@
         ;           -> mode 2:   (set! (deref (field self 'c)) (rewrite v))
         ; A set! whose target is NOT a capture falls through to the generic
         ; rewrite, which leaves the target symbol verbatim (correct).
-        (when (and (= h "set!") (= (node-len node) 3))
-          (let (tgt:&Node (unsafe/cast &Node (node-at node 1)))
-            (when (= (tgt 'kind) NODE-SYM)
-              (let (cname:Symbol (symbol-none)
-                    cti:Symbol (symbol-none))
-                (split-typed (tgt 's)
-                             (as &Symbol &cname)
-                             (as &Symbol &cti))
-                (when (and (not (symbol-none? cname))
-                           (= (fn-bound-has bound cname) 0)
-                           (!= (fn-bound-has caps cname) 0))
-                  (let (val-rw:ptr (fn-rewrite-captures (node-at node 2) caps bound self-sym line mode)
-                        cname-sym:ptr (as ptr (intern-node cname))
-                        field-access:ptr
-                          (node-list3 (intern-node (symbol-intern "field"))
-                            self-sym
-                            (quoted-selector cname-sym line) line))
-                    (if (= mode 2)
-                      (return (set-place-cell
-                                (node-list2 (intern-node (symbol-intern "deref"))
-                                  field-access line)
-                                val-rw line))
-                      (return (set-place-cell
-                                (member-place-cell self-sym
-                                  (quoted-selector cname-sym line) line)
-                                val-rw line)))))))))
+      (when (and (= h "set!") (= (node-len node) 3))
+        (let (tgt:&Node (unsafe/cast &Node (node-at node 1)))
+          (when (= (tgt 'kind) NODE-SYM)
+            (let (cname:Symbol (symbol-none)
+                  cti:Symbol (symbol-none))
+              (split-typed (tgt 's)
+                           (as &Symbol &cname)
+                           (as &Symbol &cti))
+              (when (and (not (symbol-none? cname))
+                         (= (fn-bound-has bound cname) 0)
+                         (!= (fn-bound-has caps cname) 0))
+                (let (val-rw:?&Node (fn-rewrite-captures (node-at node 2) caps bound self-sym line mode)
+                      cname-sym:ptr (as ptr (intern-node cname))
+                      field-access:ptr
+                        (node-list3 (intern-node (symbol-intern "field"))
+                                    self-sym
+                                    (quoted-selector cname-sym line) line))
+                  (when (= null val-rw) (return null))
+                  (if (= mode 2)
+                    (return (set-place-cell
+                             (node-list2 (intern-node (symbol-intern "deref"))
+                                         field-access line)
+                             val-rw line))
+                    (return (set-place-cell
+                             (member-place-cell self-sym
+                                                (quoted-selector cname-sym line) line)
+                             val-rw line)))))))))
         ; let / with: init exprs see the outer set; the body sees `bound`
         ; extended by the new binding names (a shadowing binding stops rewrite).
-        (when (or (= h "let") (= h "with"))
-          (let (binds:ptr (node-at node 1))
-            (when (node-is-list binds)
-              (let (inner-bound:ptr (fn-bind-let-names binds bound)
-                    new-binds:ptr (fn-rewrite-let-binds binds caps bound self-sym line mode)
-                    new-body:ptr (fn-rewrite-list-from node 2 caps inner-bound self-sym line mode))
-                (return (node-cons hd
-                          (node-cons new-binds new-body line) line))))
+      (when (or (= h "let") (= h "with"))
+        (let (binds:ptr (node-at node 1))
+          (when (node-is-list binds)
+            (let (inner-bound:ptr (fn-bind-let-names binds bound)
+                  new-binds:&Node (fn-rewrite-let-binds binds caps bound self-sym line mode)
+                  new-body:?&Node (fn-rewrite-list-from node 2 caps inner-bound self-sym line mode))
+              (when (= null new-body) (return null))
+              (return (node-cons hd
+                                 (node-cons new-binds new-body line) line))))
             ; A malformed binding list is left to the real emit to diagnose.
-            (return node)))
+          (return node)))
         ; Nested lambda: rewrite its body with the inner params added to `bound`
         ; (a transitive capture of OUR enclosing local still rewrites to a field
         ; access on our env; the inner lambda then captures it from us).
-        (when (!= (fn-is-lambda-head h) 0)
-          (let (params:ptr (node-at node 1))
-            (when (node-is-list params)
-              (let (inner-bound:ptr (fn-bind-param-names params bound)
-                    new-body:ptr (fn-rewrite-list-from node 2 caps inner-bound self-sym line mode))
-                (return (node-cons hd
-                          (node-cons params new-body line) line))))
-            (return node)))
+      (when (!= (fn-is-lambda-head h) 0)
+        (let (params:ptr (node-at node 1))
+          (when (node-is-list params)
+            (let (inner-bound:ptr (fn-bind-param-names params bound)
+                  new-body:?&Node (fn-rewrite-list-from node 2 caps inner-bound self-sym line mode))
+              (when (= null new-body) (return null))
+              (return (node-cons hd
+                                 (node-cons params new-body line) line))))
+          (return node)))
         ; Ordinary form. The head is rewritten too, for the reason fn-capture-walk
         ; walks it: head position is a value position (member-access receiver,
         ; callable value). A call to a global is never in `caps`, so it is untouched.
-        (return (fn-rewrite-list node 0 caps bound self-sym line mode))))))
+      (return (fn-rewrite-list node 0 caps bound self-sym line mode))))
+  (die-at line "Expected Node, found none"))
 
 ; Rewrite a Node list (cons spine) element-by-element starting at index `start`,
 ; returning a fresh spine. Used for non-symbol-head forms.
-(defn fn-rewrite-list (node:?&Node start:i32 caps:?&Node bound:?&Node self-sym:?&Node line:i32 mode:i32):ptr
+(defn fn-rewrite-list (node:?&Node start:i32 caps:?&Node bound:?&Node self-sym:?&Node line:i32 mode:i32):&Node
   (let (n:i32 (node-len node)
         b:&Node (node-list-new line)
         i:i32 start)
     (while (< i n)
       (node-push b (fn-rewrite-captures (node-at node i) caps bound self-sym line mode))
       (inc! i))
-    (return (as ptr (node-list-done b)))))
+    (return (node-list-done b))))
 
 ; A fresh body spine from index `start` (used for let/with/nested-lambda bodies).
 (defn fn-rewrite-list-from (node:?&Node start:i32 caps:?&Node bound:?&Node self-sym:?&Node line:i32 mode:i32):ptr
@@ -9619,14 +9594,14 @@
 ; Rewrite the init expressions of a let/with binding list: even slots are
 ; binding names (kept verbatim), odd slots are init expressions (rewritten in
 ; the pre-binding `bound` set, matching fn-capture-walk's init handling).
-(defn fn-rewrite-let-binds (binds:?&Node caps:?&Node bound:?&Node self-sym:?&Node line:i32 mode:i32):ptr
-  (let (n:i32 (node-len binds)
-        b:&Node (node-list-new line))
-    (dotimes (i n)
-      (node-push b (if (= (% i 2) 0)
-                     (unsafe/cast ptr (node-at binds i))
-                     (fn-rewrite-captures (node-at binds i) caps bound self-sym line mode))))
-    (return (as ptr (node-list-done b)))))
+(defn fn-rewrite-let-binds (binds:?&Node caps:?&Node bound:?&Node self-sym:?&Node line:i32 mode:i32):&Node
+  (let (b:&Node (node-list-new line))
+    (when-some (bbinds binds)
+      (doseq-index (i bind bbinds)
+        (node-push b (if (even? i)
+                       bind
+                       (fn-rewrite-captures bind caps bound self-sym line mode)))))
+    (return (node-list-done b))))
 
 ; Build a `(ref <Env>)` Type from the env StructDef.
 (defn fn-env-ref-type (sd:?&StructDef):ptr
@@ -9653,7 +9628,7 @@
 ; g-out now (the env is monomorphic and fully known here, exactly like a plain
 ; defstruct). `caps` is the capture-name list; `scope` resolves each capture's
 ; Sym for its declared type.
-(defn fn-make-env-struct (caps:?&Node scope:&Scope line:i32 mode:i32 alloc-field-ty:?&Type):ptr
+(defn fn-make-env-struct (caps:?&Node scope:&Scope line:i32 mode:i32 alloc-field-ty:?&Type):&StructDef
   (let (ncaps:i32 (fn-caps-count caps)
         ; mode 2 (cfn): the env is a struct of POINTERS into the captured locals,
         ; preceded by a leading `__alloc` field holding the (ref Alloc) so
@@ -9674,22 +9649,21 @@
         (set! (aref (unsafe/cast &Symbol fnm) 0) (symbol-intern "__alloc"))
         (set! (aref (unsafe/cast &ptr ftp) 0) alloc-field-ty))
       (dotimes (i ncaps)
-        (let (crec:&Node (unsafe/cast &Node (node-at caps i)))
-          (let (cname:Symbol (crec 's))
-            (if-some (csym (scope-lookup scope cname))
-              (do
-                (let (fty:ptr (sym-effective-type csym))
+        (let (crec:&Node (node-at. caps i)
+              cname:Symbol (crec 's))
+          (if-some (csym (scope-lookup scope cname))
+            (let (fty:ptr (sym-effective-type csym))
                   ; mode 2 (cfn): the field stores a POINTER to the captured
                   ; local's storage, so its type is (ref <T>) (PTR-REF, mirroring
-                  ; what `&cap` yields). mode 0/1: the value type as-is.
-                  (when (= mode 2)
-                    (let (pt:&Type (as &Type (make-type TY-PTR)))
-                      (set! (pt 'elem) fty)
-                      (set! (pt 'pkind) PTR-REF)
-                      (set! fty (as ptr pt))))
-                  (set! (aref (unsafe/cast &Symbol fnm) (+ off i)) cname)
-                  (set! (aref (unsafe/cast &ptr ftp) (+ off i)) fty)))
-              (die-at line (fstr "vfn: internal — capture '" cname "' not in scope"))))))
+                ; what `&cap` yields). mode 0/1: the value type as-is.
+              (when (= mode 2)
+                (let (pt:&Type (as &Type (make-type TY-PTR)))
+                  (set! (pt 'elem) fty)
+                  (set! (pt 'pkind) PTR-REF)
+                  (set! fty (as ptr pt))))
+              (set! (aref (unsafe/cast &Symbol fnm) (+ off i)) cname)
+              (set! (aref (unsafe/cast &ptr ftp) (+ off i)) fty))
+            (die-at line (fstr "vfn: internal — capture '" cname "' not in scope")))))
       (struct-set-fields sd fnm ftp nf)
       ; R4: under the REPL the type buffer is what the session carries forward,
       ; and the `invoke` body naming this env is drained into a LATER module
@@ -9698,7 +9672,7 @@
       (let (ts:?&String (if (!= g-interactive 0) &g-type-stream g-out))
         (emit-struct-type-line ts sd)
         (sdef-note-emitted sd ts))
-      (return (as ptr sd)))))
+      (return sd))))
 
 ; Synthesize, register, and queue the closure's `invoke` method:
 ;   (defn invoke:<ret> ((self (ref <Env>)) <orig-params…>) <body'>)
@@ -9709,7 +9683,7 @@
 ; emitted by drain-mono-worklist, exactly as a parametric stamp is (mirrors
 ; generic-instantiate). `params-node` is the lambda's param list; the env type
 ; is prepended as the `self` receiver. Returns the queued form.
-(defn fn-make-invoke-method (env-sd:(ptr StructDef) caps:?&Node params-node:?&Node
+(defn fn-make-invoke-method (env-sd:&StructDef caps:?&Node params-node:?&Node
                                   ret-node:?&Node ret:?&Type
                                   param-types:ptr param-names:ptr nparams:i32
                                   body-list:?&Node line:i32 mode:i32):ptr
@@ -9818,12 +9792,14 @@
       ; head-first by prepending in forward order → final spine is reverse order.
       (dotimes (k nf)
         (let (fty:ptr ((field-at (sd 'fields) k) 'type))
-          (when (!= (type-conforms-drop fty) 0)
+          (when (type-conforms-drop fty)
                 (let (fname:Symbol ((field-at (sd 'fields) k) 'name)
-                                addr:ptr (node-list3 (intern-node (symbol-intern "ref"))
-                                           self-sym
-                                           (quoted-selector (as ptr (intern-node fname)) line) line)
-                                dropcall:ptr (node-list2 (intern-node (symbol-intern "drop"))
+                      addr:ptr     (node-list3 (intern-node (symbol-intern "ref"))
+                                               self-sym
+                                               (quoted-selector (as ptr (intern-node fname))
+                                                                line)
+                                               line)
+                      dropcall:ptr (node-list2 (intern-node (symbol-intern "drop"))
                                                addr line))
                   (set! body (node-cons dropcall body line)))))))
     ; Synthesize (defn drop:void ((self (ref Env))) body…).
@@ -9885,17 +9861,15 @@
 ; The vtable symbol for `key` if THIS module already defines it. A vtable is
 ; `internal`, so each REPL module that boxes the type emits its own copy.
 (defn vtable-memo-lookup (key:Symbol):Symbol
-  (dotimes (i (unsafe/cast i32 (count g-vtable-table)))
-    (let (e:&VtableEntry (invoke g-vtable-table i:usize))
-      (when (and (= (e 'key) key) (= (e 'epoch) g-module-epoch)) (return (e 'name)))))
+  (doseq (e g-vtable-table)
+    (when (and (= (e 'key) key) (= (e 'epoch) g-module-epoch)) (return (e 'name))))
   (return (symbol-none)))
 
 (defn vtable-memo-put (key:Symbol name:Symbol):void
-  (dotimes (i (unsafe/cast i32 (count g-vtable-table)))
-    (let (e:&VtableEntry (invoke g-vtable-table i:usize))
-      (when (= (e 'key) key)
-        (set! (e 'epoch) g-module-epoch)
-        (return))))
+  (doseq (e g-vtable-table)
+    (when (= (e 'key) key)
+      (set! (e 'epoch) g-module-epoch)
+      (return)))
   (let (rec:&VtableEntry (new VtableEntry g-arena))
     (set-fields! rec
                  'key   key
@@ -9905,9 +9879,8 @@
 
 ; The module stays open across an epoch bump, so its vtables are still defined in it.
 (defn vtable-memo-carry (from:i32 to:i32):void
-  (dotimes (i (unsafe/cast i32 (count g-vtable-table)))
-    (let (e:&VtableEntry (invoke g-vtable-table i:usize))
-      (when (= (e 'epoch) from) (set! (e 'epoch) to)))))
+  (doseq (e g-vtable-table)
+    (when (= (e 'epoch) from) (set! (e 'epoch) to))))
 
 ; The emitted `@invoke.p<Env>.<argtoks>` symbol for a concrete env type: scan the
 ; `invoke` generic for the METHOD-USER whose self param (param-types[0]) is
@@ -9922,19 +9895,18 @@
           ig:ptr (generic-lookup (symbol-intern "invoke")))
       (when (= ig null) (return (symbol-none)))
       (let (igg:&Generic (unsafe/cast &Generic ig))
-        (dotimes (mi (unsafe/cast i32 (count (igg 'methods))))
-          (let (mm:&Method (as &Method (invoke (igg 'methods) mi:usize)))
-            (when (= (mm 'kind) METHOD-USER)
-              (let (self-ty:ptr (aref (unsafe/cast &ptr (mm 'param-types)) 0))
-                (when (!= self-ty null)
-                  (let (st:&Type (unsafe/cast &Type self-ty))
-                    (when (and (= (st 'kind) TY-PTR)
-                               (and (!= (st 'elem) null) (= (st 'pkind) PTR-REF)))
-                      (let (et:&Type (unsafe/cast &Type (st 'elem)))
-                        (when (= (et 'kind) TY-STRUCT)
-                          (let (sd:&StructDef (unsafe/cast &StructDef (et 'sdef)))
-                            (when (and (!= (as ptr sd) null) (= (sd 'name) envname))
-                              (return (mm 'ir-name))))))))))))))
+        (doseq (mm (igg 'methods))
+          (when (= (mm 'kind) METHOD-USER)
+            (let (self-ty:ptr (aref (unsafe/cast &ptr (mm 'param-types)) 0))
+              (when (!= self-ty null)
+                (let (st:&Type (unsafe/cast &Type self-ty))
+                  (when (and (= (st 'kind) TY-PTR)
+                             (and (!= (st 'elem) null) (= (st 'pkind) PTR-REF)))
+                    (let (et:&Type (unsafe/cast &Type (st 'elem)))
+                      (when (= (et 'kind) TY-STRUCT)
+                        (let (sd:&StructDef (unsafe/cast &StructDef (et 'sdef)))
+                          (when (and (!= (as ptr sd) null) (= (sd 'name) envname))
+                            (return (mm 'ir-name)))))))))))))
       (return (symbol-none)))))
 
 ; The emitted `@drop.p<Env>` symbol for a concrete type that conforms to Drop, or
@@ -10380,19 +10352,18 @@
           ig:ptr (generic-lookup (symbol-intern "invoke")))
       (when (= ig null) (return null))
       (let (igg:&Generic (unsafe/cast &Generic ig))
-        (dotimes (mi (unsafe/cast i32 (count (igg 'methods))))
-          (let (mm:&Method (as &Method (invoke (igg 'methods) mi:usize)))
-            (when (= (mm 'kind) METHOD-USER)
-              (let (self-ty:ptr (aref (unsafe/cast &ptr (mm 'param-types)) 0))
-                (when (!= self-ty null)
-                  (let (st:&Type (unsafe/cast &Type self-ty))
-                    (when (and (= (st 'kind) TY-PTR)
-                               (and (!= (st 'elem) null) (= (st 'pkind) PTR-REF)))
-                      (let (et:&Type (unsafe/cast &Type (st 'elem)))
-                        (when (= (et 'kind) TY-STRUCT)
-                          (let (sd:&StructDef (unsafe/cast &StructDef (et 'sdef)))
-                            (when (and (!= (as ptr sd) null) (= (sd 'name) envname))
-                              (return (as ptr mm))))))))))))))
+        (doseq (mm (igg 'methods))
+          (when (= (mm 'kind) METHOD-USER)
+            (let (self-ty:ptr (aref (unsafe/cast &ptr (mm 'param-types)) 0))
+              (when (!= self-ty null)
+                (let (st:&Type (unsafe/cast &Type self-ty))
+                  (when (and (= (st 'kind) TY-PTR)
+                             (and (!= (st 'elem) null) (= (st 'pkind) PTR-REF)))
+                    (let (et:&Type (unsafe/cast &Type (st 'elem)))
+                      (when (= (et 'kind) TY-STRUCT)
+                        (let (sd:&StructDef (unsafe/cast &StructDef (et 'sdef)))
+                          (when (and (!= (as ptr sd) null) (= (sd 'name) envname))
+                            (return (as ptr mm)))))))))))))
       (return null))))
 
 ; The single, unified conformance-admission entry point the boxing coercion uses
@@ -10801,9 +10772,8 @@
 
 ; `sdef-display`'s answer for a box StructDef, or none: `__dyn.P` is an IR name.
 (defn dyn-sdef-spelling (sd:ptr):Symbol
-  (dotimes (i (unsafe/cast i32 (count g-dyn-table)))
-    (let (e:&DynEntry (invoke g-dyn-table i:usize))
-      (when (= ((e 'ty) 'sdef) sd) (return (box-spelling (e 'ty))))))
+  (doseq (e g-dyn-table)
+    (when (= ((e 'ty) 'sdef) sd) (return (box-spelling (e 'ty)))))
   (return (symbol-none)))
 
 ; Stage 15 B6: the erased-slot coercion's missing type check. TE-3 returned an
@@ -11232,15 +11202,7 @@
                     slot ", i32 0, i32 " k "\n")
               ; Per-capture population: mode 0 = vfn clone, mode 1 = mfn move.
               (if (= mode 0)
-                (if (= (type-conforms-drop fty) 0)
-                  ; POD / trivially-copyable: a plain value copy (bitwise clone).
-                  (let (init-node:ptr (as ptr (intern-node cname))
-                        v:&Val (emit-node init-node scope)
-                        coerced:ptr (coerce-int-val v fty line))
-                    (when (= coerced null)
-                      (die-at line (fstr "vfn: capture '" cname "' value type mismatch")))
-                    (emit g-body-stream "  store " fty-ir " "
-                          (-> coerced (unsafe/cast &Val _) (_ 'val)) ", ptr " gep "\n"))
+                (if (type-conforms-drop fty)
                   ; Drop capture: require a hand-written Clone, else direct to mfn; then
                   ; deep-clone via `(clone &x)`.
                   (do
@@ -11257,7 +11219,15 @@
                       (when (= coerced null)
                         (die-at line (fstr "vfn: clone of capture '" cname "' type mismatch")))
                       (emit g-body-stream "  store " fty-ir " "
-                            (-> coerced (unsafe/cast &Val _) (_ 'val)) ", ptr " gep "\n"))))
+                            (-> coerced (unsafe/cast &Val _) (_ 'val)) ", ptr " gep "\n")))
+                  ; POD / trivially-copyable: a plain value copy (bitwise clone).
+                  (let (init-node:ptr (as ptr (intern-node cname))
+                        v:&Val (emit-node init-node scope)
+                        coerced:ptr (coerce-int-val v fty line))
+                    (when (= coerced null)
+                      (die-at line (fstr "vfn: capture '" cname "' value type mismatch")))
+                    (emit g-body-stream "  store " fty-ir " "
+                          (-> coerced (unsafe/cast &Val _) (_ 'val)) ", ptr " gep "\n")))
                 ; mfn move: classify by with-ownership. A with-owned capture (owns=1)
                 ; is routed through `(move x)` — emit-move disarms its with-cleanup
                 ; (stores null into its cslot), marks it consumed (moved=1; any later
@@ -11266,7 +11236,7 @@
                 ; non-owned capture (a let binding / by-value param) has no with-cleanup
                 ; to disarm, so moving it == copying it: a bare-symbol bitwise copy.
                 (do
-                  (when (!= (type-conforms-drop fty) 0)
+                  (when (type-conforms-drop fty)
                     (set! @out-owns-drop 1))
                   (if-some (csym (scope-lookup scope cname))
                     (if (= (csym 'owns) 0)
@@ -11335,12 +11305,13 @@
               (set! (aref (unsafe/cast &ptr param-types) pi) pty)
               (set! (aref (unsafe/cast &Symbol param-names) pi) pname)))
           ; --- Env struct + invoke method ---
-          (let (env-sd:ptr (fn-make-env-struct caps-head scope line 0 null)
-                body-list:ptr (-> cc (node-rest _) (unsafe/cast &Node _) (node-rest _)
-                                     (unsafe/cast &Node _) (node-rest _))
-                owns-drop:i32 0)
-            (let (inv:ptr (fn-make-invoke-method env-sd caps-head params-node ret-node ret
-                                                 param-types param-names nparams body-list line 0))
+          (let (env-sd:&StructDef (fn-make-env-struct caps-head scope line 0 null)
+                body-list:ptr     (-> cc (node-rest _) (unsafe/cast &Node _) (node-rest _)
+                                         (unsafe/cast &Node _) (node-rest _))
+                owns-drop:i32     0)
+            (let (inv:ptr (fn-make-invoke-method env-sd caps-head params-node
+                                                        ret-node ret param-types param-names
+                                                        nparams body-list line 0))
               (when (!= g-resolve 0) (resolve-map-closure call inv 2 scope)))
             ; Determine ownership up front by scanning the env field types: if any
             ; field is a Drop type, the closure owns its cloned resources, so
@@ -11348,10 +11319,9 @@
             ; env value is emitted — a with-binding of this env (in the enclosing
             ; scope, currently being emitted) consults the conformance to arm its
             ; scope-exit drop, so it must already be recorded.
-            (let (nf:i32 (-> env-sd (unsafe/cast &StructDef _) (_ 'num-fields)))
-              (dotimes (fi nf)
-                (when (!= (type-conforms-drop
-                            ((field-at (-> env-sd (unsafe/cast &StructDef _) (_ 'fields)) fi) 'type)) 0)
+            (when-some (fields (env-sd 'fields))
+              (doseq (f fields)
+                (when (type-conforms-drop (f 'type))
                   (set! owns-drop 1))))
             (when (!= owns-drop 0)
               (fn-make-drop-method env-sd line 0))
@@ -11417,7 +11387,7 @@
               (set! (aref (unsafe/cast &ptr param-types) pi) pty)
               (set! (aref (unsafe/cast &Symbol param-names) pi) pname)))
           ; --- Env struct + invoke method (reused from L4 as-is) ---
-          (let (env-sd:ptr (fn-make-env-struct caps-head scope line 1 null)
+          (let (env-sd:&StructDef (fn-make-env-struct caps-head scope line 1 null)
                 body-list:ptr (-> cc (node-rest _) (unsafe/cast &Node _) (node-rest _)
                                      (unsafe/cast &Node _) (node-rest _))
                 owns-drop:i32 0)
@@ -11429,10 +11399,9 @@
             ; (Env, Drop) conformance BEFORE the env value is emitted (a with-
             ; binding of this env consults the conformance to arm its scope-exit
             ; drop, so it must already be recorded).
-            (let (nf:i32 (-> env-sd (unsafe/cast &StructDef _) (_ 'num-fields)))
-              (dotimes (fi nf)
-                (when (!= (type-conforms-drop
-                            ((field-at (-> env-sd (unsafe/cast &StructDef _) (_ 'fields)) fi) 'type)) 0)
+            (when-some (fields (env-sd 'fields))
+              (doseq (f fields)
+                (when (type-conforms-drop (f 'type))
                   (set! owns-drop 1))))
             (when (!= owns-drop 0)
               (fn-make-drop-method env-sd line 0))
@@ -11518,11 +11487,20 @@
                 (set! (aref (unsafe/cast &ptr param-types) pi) pty)
                 (set! (aref (unsafe/cast &Symbol param-names) pi) pname)))
             ; --- Env struct (mode 2: __alloc + ptr fields) + invoke (mode 2) ---
-            (let (env-sd:ptr (fn-make-env-struct caps-head scope line 2 (alloc-val 'type))
+            (let (env-sd:&StructDef (fn-make-env-struct caps-head scope line 2 (alloc-val 'type))
                   body-list:ptr (-> cc (node-rest _) (unsafe/cast &Node _) (node-rest _)
                                      (unsafe/cast &Node _) (node-rest _) (unsafe/cast &Node _) (node-rest _)))
-              (let (inv:ptr (fn-make-invoke-method env-sd caps-head params-node ret-node ret
-                                                   param-types param-names nparams body-list line 2))
+              (let (inv:ptr (fn-make-invoke-method env-sd
+                                                   caps-head
+                                                   params-node
+                                                   ret-node
+                                                   ret
+                                                   param-types
+                                                   param-names
+                                                   nparams
+                                                   body-list
+                                                   line
+                                                   2))
                 (when (!= g-resolve 0) (resolve-map-closure call inv 3 scope)))
               ; A cfn always owns its (heap) env storage, so it always conforms to
               ; Drop and gets a synthesized drop that frees the env via the stored
@@ -12467,9 +12445,9 @@
         (let (tmp:StrView (new-tmp)
               ty-ir:StrView (type-to-ir result-type))
           (emit g-body-stream "  " tmp " = phi " ty-ir " ")
-          (dotimes (k (count vals))
+          (doseq-index (k val vals)
             (when (> k 0) (emit g-body-stream ", "))
-            (emit g-body-stream "[ " (invoke vals k) ", %" (invoke preds k) " ]"))
+            (emit g-body-stream "[ " val ", %" (invoke preds k) " ]"))
           (when (= has-fallthrough 1)
             (emit g-body-stream ", [ undef, %" fall-lbl " ]"))
           (emit g-body-stream "\n")
@@ -12569,8 +12547,9 @@
 (defn set-call-cell (place:?&Node v:?&Node line:i32):ptr
   (let (n:i32 (node-len place)
         call:&Node (node-list-new line))
+    (when (= null place) (return (as ptr call)))
     (node-push call (intern-node (symbol-intern "set")))
-    (dotimes (i n) (node-push call (node-at place i)))
+    (doseq (p place) (node-push call p))
     (node-push call v)
     (return (as ptr call))))
 
@@ -13302,17 +13281,17 @@
           (return rv))))))
 
 ; (S e0 e1 ... | (field v) ...) -> &S compound literal (struct-name head).
-(defn emit-struct-lit (call:?&Node scope:&Scope sd:?&StructDef):&Val
-  (let (cc:&Node (unsafe/cast &Node call)
-        sdef:&StructDef (unsafe/cast &StructDef sd)
-        nargs:i32 (- (node-len cc) 1)
-        nfields:i32 ((unsafe/cast &StructDef sd) 'num-fields))
+(defn emit-struct-lit (call:?&Node scope:&Scope sdef:?&StructDef):&Val
+  (when (= null call) (die-at 0 "emit-struct-lit called with null call"))
+  (when (= null sdef) (die-at (call 'line) "emit-struct-lit called with null StructDef"))
+  (let (nargs:i32 (- (node-len call) 1)
+        nfields:i32 (sdef 'num-fields))
     ; W1d: a cycle-pending layout has nfields == 0, so every initializer would
     ; look like one too many. Say what actually went wrong.
-    (reject-cycle-pending-sdef sd (cc 'line) "struct literal")
-    (when-some (copied (struct-lit-copy call scope sd)) (return copied))
+    (reject-cycle-pending-sdef sdef (call 'line) "struct literal")
+    (when-some (copied (struct-lit-copy call scope sdef)) (return copied))
     (when (> nargs nfields)
-      (die-at (cc 'line) (fstr "struct literal: too many initializers for struct '" (sdef-display sdef)
+      (die-at (call 'line) (fstr "struct literal: too many initializers for struct '" (sdef-display sdef)
                                "'")))
     (let (vals:ptr (arena-alloc (* nfields 8))
           seen:ptr (arena-alloc (* nfields 4))
@@ -13324,28 +13303,28 @@
         (inc! i))
       (set! i 0)
       (while (< i nargs)
-        (let (arg:&Node (unsafe/cast &Node (node-at cc (+ 1 i)))
-              is-designated:i32 (struct-lit-designated sd arg scope))
+        (let (arg:&Node (node-at. call (+ 1 i))
+              is-designated:i32 (struct-lit-designated sdef arg scope))
           (if (!= is-designated 0)
-            (let (fname-node:&Node (unsafe/cast &Node (node-at arg 0))
+            (let (fname-node:&Node (node-at. arg 0)
                   vexpr:ptr (node-at arg 1)
-                  fidx:i32 (struct-field-idx sd (fname-node 's)))
+                  fidx:i32 (struct-field-idx sdef (fname-node 's)))
               (when (< fidx 0)
-                (die-at (node-line (as ptr fname-node) (cc 'line))
+                (die-at (node-line (as ptr fname-node) (call 'line))
                   (fstr "struct literal: no field '" (fname-node 's) "'")))
               (when (!= (aref (unsafe/cast &i32 seen) fidx) 0)
-                (die-at (node-line (as ptr fname-node) (cc 'line))
+                (die-at (node-line (as ptr fname-node) (call 'line))
                   (fstr "struct literal: field '" (fname-node 's) "' specified twice"
                         (designated-note (fname-node 's) scope))))
               (set! (aref (unsafe/cast &i32 seen) fidx) 1)
               (let (ftype:ptr ((field-at (sdef 'fields) fidx) 'type)
-                    av:?&Val (struct-lit-array-field vexpr (unsafe/cast &Type ftype) scope (cc 'line))
+                    av:?&Val (struct-lit-array-field vexpr (unsafe/cast &Type ftype) scope (call 'line))
                     v:&Val (if-some (a av) a
                              (maybe-box-into-slot (emit-node-as arg 1 (arg-target-rewrite vexpr ftype) scope)
-                                                  ftype scope (cc 'line)))
-                    coerced:ptr (coerce-int-val v ftype (cc 'line)))
+                                                  ftype scope (call 'line)))
+                    coerced:ptr (coerce-int-val v ftype (call 'line)))
                 (when (= coerced null)
-                  (die-at (cc 'line)
+                  (die-at (call 'line)
                     (fstr "struct literal: type mismatch for field '" (fname-node 's) "'"
                           (designated-note (fname-node 's) scope))))
                 (set! (aref (unsafe/cast &ptr vals) fidx) coerced)))
@@ -13354,15 +13333,15 @@
                           (!= (aref (unsafe/cast &i32 seen) pos-idx) 0))
                 (inc! pos-idx))
               (when (>= pos-idx nfields)
-                (die-at (node-line (as ptr arg) (cc 'line)) "struct literal: too many positional initializers"))
+                (die-at (node-line (as ptr arg) (call 'line)) "struct literal: too many positional initializers"))
               (let (ftype:ptr ((field-at (sdef 'fields) pos-idx) 'type)
-                    av:?&Val (struct-lit-array-field arg (unsafe/cast &Type ftype) scope (cc 'line))
+                    av:?&Val (struct-lit-array-field arg (unsafe/cast &Type ftype) scope (call 'line))
                     v:&Val (if-some (a av) a
                              (maybe-box-into-slot (emit-node-as call (+ 1 i) (arg-target-rewrite arg ftype) scope)
-                                                  ftype scope (cc 'line)))
-                    coerced:ptr (coerce-int-val v ftype (cc 'line)))
+                                                  ftype scope (call 'line)))
+                    coerced:ptr (coerce-int-val v ftype (call 'line)))
                 (when (= coerced null)
-                  (die-at (cc 'line)
+                  (die-at (call 'line)
                     (fstr "struct literal: type mismatch for field '" ((field-at (sdef 'fields) pos-idx) 'name)
                           "' (positional initializer)")))
                 (set! (aref (unsafe/cast &i32 seen) pos-idx) 1)
@@ -13380,32 +13359,32 @@
         ; literal's IR moves.
         (when (!= (struct-has-bitfield sdef) 0)
           (emit g-body-stream "  store %" sname " zeroinitializer, ptr " slot "\n"))
-        (dotimes (k nfields)
-          (let (f:&Field (field-at (sdef 'fields) k)
-                vp:ptr (aref (unsafe/cast &ptr vals) k))
-            (if (!= (f 'bit-width) 0)
+        (when-some (fields (sdef 'fields))
+          (doseq-index (k f fields)
+            (let (vp:ptr (aref (unsafe/cast &ptr vals) k))
+              (if (!= (f 'bit-width) 0)
               ; A bit-field with no initializer is already zero from the fill
               ; above; a zero-width member holds nothing to write at all.
-              (when (and (!= vp null) (> (f 'bit-width) 0))
-                (let (fr:&FieldRef (make-field-ref sdef k))
-                  (emit-bitfield-store (emit-field-gep slot fr) fr
-                                       ((unsafe/cast &Val vp) 'val))))
-              (let (ftype:ptr (f 'type)
-                    ftype-ir:StrView (type-to-ir ftype)
-                    gep:StrView (new-tmp))
-                (emit g-body-stream "  " gep " = getelementptr inbounds %" sname ", ptr " slot
-                      ", i32 0, i32 " (field-ir-index sdef k) "\n")
-                (if (= vp null)
+                (when (and (!= vp null) (> (f 'bit-width) 0))
+                  (let (fr:&FieldRef (make-field-ref sdef k))
+                    (emit-bitfield-store (emit-field-gep slot fr) fr
+                                         ((unsafe/cast &Val vp) 'val))))
+                (let (ftype:ptr (f 'type)
+                      ftype-ir:StrView (type-to-ir ftype)
+                      gep:StrView (new-tmp))
+                  (emit g-body-stream "  " gep " = getelementptr inbounds %" sname ", ptr " slot
+                        ", i32 0, i32 " (field-ir-index sdef k) "\n")
+                  (if (= vp null)
                     (do (require-zero-value ftype
-                          (fstr "struct literal: field '" (f 'name) "' of " (sdef-display sdef) " is not set")
-                          (cc 'line))
-                        (emit-zero-store ftype gep sdef))
+                                            (fstr "struct literal: field '" (f 'name) "' of " (sdef-display sdef) " is not set")
+                                            (call 'line))
+                      (emit-zero-store ftype gep sdef))
                     (let (cv:&Val (unsafe/cast &Val vp))
                       (emit g-body-stream "  store " ftype-ir " " (cv 'val) ", ptr " gep
-                            (packed-align-suffix sdef) "\n")))))))
+                            (packed-align-suffix sdef) "\n"))))))))
         (let (pt:&Type (as &Type (make-type TY-PTR))
               st:&Type (as &Type (make-type TY-STRUCT)))
-          (set! (st 'sdef) sd)
+          (set! (st 'sdef) sdef)
           (set! (pt 'elem) (as ptr st))
           ; A stack compound literal is a valid, non-null address (ref T).
           (set! (pt 'pkind) PTR-REF)
@@ -13511,7 +13490,7 @@
     ; would stamp and then discard, leaving every element past the first unseen.
     (when (= (n 'kind) NODE-LIST)
       (dotimes (i (node-len n))
-        (let (e:?&Node (as ?&Node (node-at n i)))
+        (let (e:?&Node (node-at n i))
           (when (= e null) (macro-null-element mname n i ln))
           (stamp-macro-lines e ln mname))))))
 
@@ -13748,15 +13727,14 @@
 ; — so target-typing argument `i` can never change which method wins.
 (defn generic-arg-target (g:&Generic nargs:i32 i:i32):?&Type
   (let (t:?&Type null)
-    (dotimes (k (unsafe/cast i32 (count (g 'methods))))
-      (let (m:&Method (invoke (g 'methods) k:usize))
-        (when (or (!= (m 'kind) METHOD-USER) (!= (m 'has-rest) 0) (!= (m 'variadic) 0)
-                  (and (!= (m 'fn-type) null) (!= (-> (m 'fn-type) (_ 'nopt)) 0)))
-          (return null))
-        (when (= (m 'num-params) nargs)
-          (let (pt:?&Type (aref (unsafe/cast &ptr (m 'param-types)) i))
-            (cond (= t null) (set! t pt)
-                  (= (type-eq t pt) 0) (return null))))))
+    (doseq (m (g 'methods))
+      (when (or (!= (m 'kind) METHOD-USER) (!= (m 'has-rest) 0) (!= (m 'variadic) 0)
+                (and (!= (m 'fn-type) null) (!= (-> (m 'fn-type) (_ 'nopt)) 0)))
+        (return null))
+      (when (= (m 'num-params) nargs)
+        (let (pt:?&Type (aref (unsafe/cast &ptr (m 'param-types)) i))
+          (cond (= t null) (set! t pt)
+                (= (type-eq t pt) 0) (return null)))))
     (return t)))
 
 ; Does an argument of static type `at` (node `an`) leave parameter `pt` a candidate?
@@ -13830,15 +13808,13 @@
     (dotimes (j nargs)
       (set! (aref (unsafe/cast &ptr ats) j)
             (if (= j i) null (node-type (node-at nn (+ j 1)) scope))))
-    (dotimes (k (unsafe/cast i32 (count (g 'methods))))
-      (let (m:&Method (invoke (g 'methods) k:usize))
-        ; A stamped instance is its template's cache; counting both would be two.
-        (when (and (= (m 'num-params) nargs) (= (m 'has-rest) 0) (= (m 'variadic) 0)
-                   (= (as ptr (m 'origin-template)) null))
-          (let (pt:?&Type (literal-arg-candidate m ats nn nargs i))
-            (when (!= (lit-const-want (as ptr pt) ctmpl) null)
-              (inc! hits)
-              (set! found pt))))))
+    (doseq (m (g 'methods))
+      (when (and (= (m 'num-params) nargs) (= (m 'has-rest) 0) (= (m 'variadic) 0)
+                 (= (as ptr (m 'origin-template)) null))
+        (let (pt:?&Type (literal-arg-candidate m ats nn nargs i))
+          (when (!= (lit-const-want (as ptr pt) ctmpl) null)
+            (inc! hits)
+            (set! found pt)))))
     (return (if (= hits 1) found null))))
 
 ; A sum constructor's type from the other arguments: `(conj &v none)` on a
@@ -13851,14 +13827,13 @@
     (dotimes (j nargs)
       (set! (aref (unsafe/cast &ptr ats) j)
             (if (= j i) null (node-type (node-at nn (+ j 1)) scope))))
-    (dotimes (k (unsafe/cast i32 (count (g 'methods))))
-      (let (m:&Method (invoke (g 'methods) k:usize))
-        (when (and (= (m 'num-params) nargs) (= (m 'has-rest) 0) (= (m 'variadic) 0)
-                   (= (as ptr (m 'origin-template)) null))
-          (let (pt:?&Type (literal-arg-candidate m ats nn nargs i))
-            (when (!= pt null)
-              (inc! hits)
-              (set! found pt))))))
+    (doseq (m (g 'methods))
+      (when (and (= (m 'num-params) nargs) (= (m 'has-rest) 0) (= (m 'variadic) 0)
+                 (= (as ptr (m 'origin-template)) null))
+        (let (pt:?&Type (literal-arg-candidate m ats nn nargs i))
+          (when (!= pt null)
+            (inc! hits)
+            (set! found pt)))))
     (resolve-quiet-leave)
     (return (if (= hits 1) found null))))
 
@@ -14252,11 +14227,10 @@
       BK-GLOBAL          (set! file ((unsafe/cast &Sym payload) 'src-file))
       BK-GENERIC
         (let (g:&Generic (unsafe/cast &Generic payload))
-          (dotimes (i (unsafe/cast i32 (count (g 'methods))))
-            (let (m:&Method (as &Method (invoke (g 'methods) i:usize)))
-              (when (or (= (m 'kind) METHOD-INTRINSIC) (qq-prelude-file? (m 'src-file)))
-                (return false))
-              (when (symbol-none? file) (set! file (m 'src-file))))))
+          (doseq (m (g 'methods))
+            (when (or (= (m 'kind) METHOD-INTRINSIC) (qq-prelude-file? (m 'src-file)))
+              (return false))
+            (when (symbol-none? file) (set! file (m 'src-file)))))
       BK-MACRO           (set! file ((unsafe/cast &MacroDef payload) 'src-file))
       BK-PROTOCOL        (set! file ((unsafe/cast &Protocol payload) 'src-file))
       BK-STRUCT          (set! file ((unsafe/cast &StructDef payload) 'src-file))
@@ -14293,19 +14267,19 @@
   (return null))
 
 (defn note-file-macros (forms:?&Node):void
-  (dotimes (i (node-len forms))
-    (let (f:?&Node (node-at forms i))
-      (when (= (node-kind f) NODE-LIST)
-        (let (h:Symbol (qq-head (unsafe/cast &Node f))
-              n:?&Node (node-at f 1))
-          ; A `user` file's private macro has no full name; its forward reference stays bare.
-          (when (and (or (= h "defmacro") (and (= h "defmacro-") (!= g-current-ns g-ns-user)))
-                     (= (node-kind n) NODE-SYM)
-                     (not (file-defines-macro? g-source-path ((unsafe/cast &Node n) 's))))
-            (let (rec:&FileMacro (new FileMacro g-arena))
-              (set! (rec 'path) g-source-path)
-              (set! (rec 'name) ((unsafe/cast &Node n) 's))
-              (conj g-file-macros rec))))))))
+  (when (= null forms) (return))
+  (doseq (f forms)
+    (when (= (node-kind f) NODE-LIST)
+      (let (h:Symbol (qq-head (unsafe/cast &Node f))
+            n:?&Node (node-at f 1))
+        ; A `user` file's private macro has no full name; its forward reference stays bare.
+        (when (and (or (= h "defmacro") (and (= h "defmacro-") (!= g-current-ns g-ns-user)))
+                   (= (node-kind n) NODE-SYM)
+                   (not (file-defines-macro? g-source-path ((unsafe/cast &Node n) 's))))
+          (let (rec:&FileMacro (new FileMacro g-arena))
+            (set! (rec 'path) g-source-path)
+            (set! (rec 'name) ((unsafe/cast &Node n) 's))
+            (conj g-file-macros rec)))))))
 
 (defn file-defines-macro? (path:Symbol name:Symbol):bool
   (doseq (m g-file-macros (VecIter &FileMacro))
@@ -14367,8 +14341,8 @@
       (when (and (proto-declares-method? p bare)
                  (qq-ns-covers? (unsafe/cast &Generic full) view (p 'src-ns)))
         (return (p 'src-ns))))
-    (dotimes (i n)
-      (let (ns:Symbol ((as &Method (invoke (view 'methods) i:usize)) 'src-ns))
+    (doseq (m (view 'methods))
+      (let (ns:Symbol (m 'src-ns))
         (when (qq-ns-covers? (unsafe/cast &Generic full) view ns) (return ns))
         (let (one:StrView (fstr "'" ns "/" bare "'"))
           (when (not (strview-contains seen one))
@@ -14392,11 +14366,11 @@
   (let (sv:StrView (symbol-as-view spelling)
         start:usize from
         n:usize (symbol-len spelling))
-    (dotimes (i (unsafe/cast i32 (- n from)))
-      (when (= (symbol-byte-at spelling (+ from (as usize i))) 58)
-        (set! start (+ (+ from (as usize i)) (as usize 1)))))
+    (dotimes (i (- n from))
+      (when (= (symbol-byte-at spelling (+ from i)) 58)
+        (set! start (+ (+ from i) 1))))
     (while (and (< start n) (qq-type-sigil? (symbol-byte-at spelling start)))
-      (set! start (+ start (as usize 1))))
+      (set! start (+ start 1)))
     (when (>= start n) (return spelling))
     (let (leaf:Symbol (symbol-intern (strview-drop-bytes sv start))
           full:Symbol (qq-name leaf true line))
@@ -14524,26 +14498,27 @@
       (set! i (+ i stride)))))
 
 (defn qq-report-binders (lst:&Node h:Symbol line:i32):void
-  (cond (or (= h "let") (= h "with"))
+  (case h
+        (:or "let" "with")
           (qq-check-binder-list (node-at lst 1) 2 line)
-        (or (= h "when-some") (= h "if-some") (= h "dotimes") (= h "doseq")
-            (= h "doseq-iter") (= h "for"))
+        (:or "when-some" "if-some" "dotimes" "doseq"
+             "doseq-iter" "for")
           (qq-check-binder (node-at lst 1) line)
-        (= h "fn")
+        "fn"
           (qq-check-binder-list (node-at lst 1) 1 line)
-        (or (= h "defn") (= h "defn-") (= h "defmacro") (= h "defmacro-"))
+        (:or "defn" "defn-" "defmacro" "defmacro-")
           (do (qq-check-binder (node-at lst 1) line)
               (qq-check-binder-list (node-at lst 2) 1 line))
-        (or (= h "defvar") (= h "defvar-") (= h "defconst") (= h "defconst-")
-            (= h "defstruct") (= h "defstruct-") (= h "defunion") (= h "defunion-")
-            (= h "defenum") (= h "defenum-") (= h "defprotocol") (= h "defprotocol-")
-            (= h "deferror") (= h "extern") (= h "deftype"))
+        (:or "defvar" "defvar-" "defconst" "defconst-"
+             "defstruct" "defstruct-" "defunion" "defunion-"
+             "defenum" "defenum-" "defprotocol" "defprotocol-"
+             "deferror" "extern" "deftype")
           (qq-check-binder (node-at lst 1) line)
-        (= h "extend")
-          (dotimes (i (node-len lst))
-            (when (and (>= i 3) (= (node-kind (node-at lst i)) NODE-LIST))
-              (qq-check-binder (node-at (node-at lst i) 0) line)))
-        true 0))
+        "extend"
+          (doseq-index (i elt lst)
+            (when (and (>= i 3) (= (node-kind elt) NODE-LIST))
+              (qq-check-binder (node-at elt 0) line)))
+        0))
 
 ; Where a `):Ret` keyword sits in a form with this head, or -1 (§3.8).
 (defn qq-ret-index (h:Symbol):i32
@@ -14579,36 +14554,34 @@
         changed:bool false)
     (when (or (= h "quote") (= h "unquote") (= h "unquote-splice")) (return lst))
     (when (!= g-report-qq 0) (qq-report-binders lst h here))
-    (dotimes (i n)
-      (let (e:?&Node (node-at lst i)
-            mark:usize (resolve-qq-mark)
+    (doseq-index (i e lst)
+      (let (mark:usize (resolve-qq-mark)
             r:?&Node e)
         (cond (and (= i 1) (qq-union-lit? lst)) 0
               (= i (qq-binder-slot h))
                 (set! r (if (= (node-kind e) NODE-LIST)
-                          (qq-resolve-binders (unsafe/cast &Node e) (qq-binder-stride h) here)
+                          (qq-resolve-binders e (qq-binder-stride h) here)
                           (qq-resolve-binder e here)))
               (and (= h "match") (>= i 2) (= (node-kind e) NODE-LIST))
-                (let (arm:&Node (unsafe/cast &Node e)
+                (let (arm:&Node e
                       na:&Node (node-list-new (arm 'line))
                       armc:bool false)
-                  (dotimes (j (node-len arm))
-                    (let (ae:?&Node (node-at arm j)
-                          mark:usize (resolve-qq-mark)
+                  (doseq-index (j ae arm)
+                    (let (mark:usize (resolve-qq-mark)
                           ar:?&Node (if (= j 0) ae (qq-resolve-node ae -1 here)))
                       (resolve-qq-flush arm j mark)
                       (when (!= (as ptr ar) (as ptr ae)) (set! armc true))
                       (node-push na ar)))
                   (when armc (set! r na)))
               (and (= i ret-at) (= (node-kind e) NODE-KEYWORD))
-                (let (k:&Node (unsafe/cast &Node e)
-                      t:Symbol (qq-name-type-leaf (k 's) (as usize 0) here))
+                (let (k:&Node e
+                      t:Symbol (qq-name-type-leaf (k 's) 0 here))
                   (when (!= t (k 's)) (set! r (qq-keyword-node k t))))
               (or (= h "defprotocol") (= h "defprotocol-"))
                 (set! r (qq-resolve-node e (if (>= i 2) 2 -1) here))
               true
                 (set! r (qq-resolve-node e (if (= (node-kind e) NODE-LIST)
-                                             (qq-ret-index (qq-head (unsafe/cast &Node e))) -1)
+                                             (qq-ret-index (qq-head e)) -1)
                                          here)))
         (resolve-qq-flush lst i mark)
         (when (!= (as ptr r) (as ptr e)) (set! changed true))
@@ -14745,11 +14718,8 @@
     (let (fresh:&(Vector &BindingAlias) (new (Vector &BindingAlias) g-arena))
       (set! g-binding-aliases (as ptr fresh))))
   (let (tbl:&(Vector &BindingAlias) (unsafe/cast &(Vector &BindingAlias) g-binding-aliases))
-    (dotimes (i (unsafe/cast i32 (count tbl)))
-      (let (e:&BindingAlias (invoke tbl i:usize))
-        ; Idempotent: a facade re-exporting the same name twice (or a re-imported
-        ; facade) must not stack entries.
-        (when (and (= (e 'kind) kind) (= (e 'key) key)) (return))))
+    (doseq (e tbl)
+      (when (and (= (e 'kind) kind) (= (e 'key) key)) (return)))
     (let (rec:&BindingAlias (new BindingAlias g-arena))
       (set-fields! rec
                    'key     key
@@ -14767,10 +14737,9 @@
     (dotimes (i (name-ref-key-count spelling))
       (match (name-ref-key-at spelling i)
         ((some k)
-          (dotimes (j (unsafe/cast i32 (count tbl)))
-            (let (e:&BindingAlias (invoke tbl j:usize))
-              (when (and (= (e 'kind) kind) (= (e 'key) k))
-                (return (e 'payload))))))
+          (doseq (e tbl)
+            (when (and (= (e 'kind) kind) (= (e 'key) k))
+              (return (e 'payload)))))
         (none 0))))
   (return null))
 
@@ -16418,13 +16387,15 @@
 (defn type-dynref-in (ty:?&Type):?&Type
   (when (= ty null) (return null))
   (when (dyn-borrowed? (as ptr ty)) (return ty))
-  (let (tt:&Type (unsafe/cast &Type ty))
-    (when (= (tt 'kind) TY-ARRAY) (return (type-dynref-in (tt 'elem))))
-    (when (and (= (tt 'kind) TY-STRUCT) (!= (tt 'sdef) null))
-      (let (sd:(ptr StructDef) (tt 'sdef))
+  (when (= (ty 'kind) TY-ARRAY) (return (type-dynref-in (ty 'elem))))
+  (when (and (= (ty 'kind) TY-STRUCT) (!= (ty 'sdef) null))
+    (let (sd:?&StructDef (ty 'sdef))
+      (when (= null sd) (return null))
+      (let (fields (sd 'fields))
+        (when (= fields null) (return null))
         (when (or (!= (sd 'is-union) 0) (!= (dyn-canonical (as ptr ty)) null)) (return null))
-        (dotimes (i (sd 'num-fields))
-          (let (b:?&Type (type-dynref-in ((field-at (sd 'fields) i) 'type)))
+        (doseq (f fields)
+          (let (b:?&Type (type-dynref-in (f 'type)))
             (when (!= b null) (return b)))))))
   (return null))
 
@@ -16467,10 +16438,12 @@
                 (defvar-const-vtables slot (tt 'elem) encl)))))))
     (when (and (= (tt 'kind) TY-STRUCT) (!= (const-struct-lit? init (tt 'sdef)) 0))
       (let (sd:(ptr StructDef) (tt 'sdef)
-            slots:ptr (const-struct-place init sd encl))
-        (dotimes (i (sd 'num-fields))
+            slots:ptr (const-struct-place init sd encl)
+            fields (sd 'fields))
+        (when (= null fields) (return))
+        (doseq-index (i f fields)
           (defvar-const-vtables (as ?&Node (aref (unsafe/cast &ptr slots) i))
-                                ((field-at (sd 'fields) i) 'type) encl))))))
+                                (f 'type) encl))))))
 
 ; Does a constant struct literal give a box field a value, at any depth? A box is
 ; built at run time (it allocates), so such a `defvar` initializes at startup.
@@ -16479,10 +16452,12 @@
   (let (tt:(ptr Type) ty)
     (when (or (!= (tt 'kind) TY-STRUCT) (= (const-struct-lit? init (tt 'sdef)) 0)) (return false))
     (let (sd:(ptr StructDef) (tt 'sdef)
-          slots:ptr (const-struct-place init sd encl))
-      (dotimes (i (sd 'num-fields))
+          slots:ptr (const-struct-place init sd encl)
+          fields (sd 'fields))
+      (when (= null fields) (return false))
+      (doseq-index (i f fields)
         (let (slot:?&Node (as ?&Node (aref (unsafe/cast &ptr slots) i))
-              ft:?&Type ((field-at (sd 'fields) i) 'type))
+              ft:?&Type (f 'type))
           (when (!= slot null)
             (if (dyn-borrowed? (as ptr ft))
               (when (= (dyn-borrow-const-target slot) null)
@@ -16492,8 +16467,8 @@
                            (!= (struct-lookup-ref (-> (node-at (as ptr slot) 0) (unsafe/cast &Node _) (_ 's)))
                                null))
                   (die-at (node-line slot encl)
-                    (fstr "defvar: a " (box-spelling ft)
-                          " field cannot borrow a struct literal, which lives only while the initializer runs -- borrow a global: &NAME")))
+                          (fstr "defvar: a " (box-spelling ft)
+                                " field cannot borrow a struct literal, which lives only while the initializer runs -- borrow a global: &NAME")))
                 (return true))
               (when (or (!= (dyn-canonical ft) null) (!= (boxedfn-canonical ft) null)
                         (const-lit-boxes? slot ft encl))
@@ -17776,11 +17751,10 @@
           (conj g-enumdefs ed))))))
 
 (defn enumdef-lookup (name:Symbol):?&EnumDef
-  (dotimes (i (count g-enumdefs))
-    (let (ed:&EnumDef (invoke g-enumdefs i:usize))
-      (when (= (ed 'name) name)
-        (return (as ptr ed)))))
-  (return null))
+  (doseq (ed g-enumdefs)
+    (when (= (ed 'name) name)
+      (return (some ed))))
+  (return none))
 
 ; Stage 15 B3′: the reference resolver for the enum NAME (its members are
 ; ordinary `g-globals` entries and were cut over by B2b).
@@ -18863,8 +18837,8 @@
 
 ; §5.4's table, one `@`-token at a time. Returns 0 only to refuse the flush.
 (defn ct-mirror-classify (irn:Symbol):i32
-  (dotimes (i (unsafe/cast i32 (count g-ctm-seen)))
-    (when (= (invoke g-ctm-seen i:usize) irn) (return 1)))
+  (doseq (seen g-ctm-seen)
+    (when (= seen irn) (return 1)))
   (conj g-ctm-seen irn)
   (let (v:StrView (symbol-as-view irn))
     ; The string table is emitted into the mirror, so these are already there.
@@ -18877,8 +18851,8 @@
           (conj g-ctm-decls p)
           (return 1))
         ; An earlier flush already defined it into the same JITDylib.
-        (dotimes (i (unsafe/cast i32 (count g-ct-mirror-defined)))
-          (when (= (invoke g-ct-mirror-defined i:usize) irn)
+        (doseq (defined g-ct-mirror-defined)
+          (when (= defined irn)
             (conj g-ctm-decls p)
             (return 1)))
         (when (= (p 'ir-end) 0)
@@ -18894,8 +18868,8 @@
         (when (and (!= (g 'from-lib) 0) (!= (host-exports? irn) 0))
           (conj g-ctm-gdecls g)
           (return 1))
-        (dotimes (i (unsafe/cast i32 (count g-ct-mirror-defined)))
-          (when (= (invoke g-ct-mirror-defined i:usize) irn)
+        (doseq (defined g-ct-mirror-defined)
+          (when (= defined irn)
             (conj g-ctm-gdecls g)
             (return 1)))
         (when (= (g 'ir-end) 0)
@@ -19023,8 +18997,8 @@
 ; Is `irn` one of the globals THIS mirror defines? Only those may have their
 ; queued initializer re-emitted here — an earlier flush's ran at its own flush.
 (defn ct-mirror-defines-global (irn:Symbol):i32
-  (dotimes (i (unsafe/cast i32 (count g-ctm-globals)))
-    (when (= (-> (invoke g-ctm-globals i:usize) (_ 'ir-name)) irn) (return 1)))
+  (doseq (c g-ctm-globals)
+    (when (= (-> c (_ 'ir-name)) irn) (return 1)))
   (return 0))
 
 ; L6: the queued runtime initializers of the globals this mirror defines, as
@@ -19083,17 +19057,17 @@
 ; one IR parse until a macro actually calls in.
 (defn ct-mirror-emit-module (line:i32 initir:&String init-sym:Symbol):void
   (drain-pending-union-irs)
-  (let ((mdecl String) (make String)
-        (mdef String) (make String))
-    (dotimes (i (unsafe/cast i32 (count g-ctm-gdecls)))
-      (ct-mirror-global-declare-to &mdecl (invoke g-ctm-gdecls i:usize)))
-    (dotimes (i (unsafe/cast i32 (count g-ctm-decls)))
-      (progdefn-declare-to &mdecl (invoke g-ctm-decls i:usize)))
-    (dotimes (i (unsafe/cast i32 (count g-ctm-globals)))
-      (ct-mirror-put-global-span &mdef (invoke g-ctm-globals i:usize)))
-    (dotimes (i (unsafe/cast i32 (count g-ctm-defs)))
-      (ct-mirror-put-span &mdef (invoke g-ctm-defs i:usize)))
-    (let ((irs String) (make String))
+  (let ((mdecl String) (make String g-arena)
+        (mdef String) (make String g-arena))
+    (doseq (gdecl g-ctm-gdecls)
+      (ct-mirror-global-declare-to &mdecl gdecl))
+    (doseq (decl g-ctm-decls)
+      (progdefn-declare-to &mdecl decl))
+    (doseq (global g-ctm-globals)
+      (ct-mirror-put-global-span &mdef global))
+    (doseq (def g-ctm-defs)
+      (ct-mirror-put-span &mdef def))
+    (let ((irs String) (make String g-arena))
       (emit irs "; ModuleID = '<ct-mirror " g-ct-mirror-count ">'\n")
       (emit irs "target triple = \"" ((unsafe/cast &Target g-host-target) 'triple) "\"\n\n")
       (emit-all irs g-type-stream)
@@ -19106,14 +19080,11 @@
       (emit-all irs mdecl)
       (emit-all irs mdef)
       (emit-all irs initir)
-      (jit-add-module (string-as-view irs) line)
-      (drop &irs))
-    (drop &mdecl)
-    (drop &mdef))
-  (dotimes (i (unsafe/cast i32 (count g-ctm-defs)))
-    (conj g-ct-mirror-defined (-> (invoke g-ctm-defs i:usize) (_ 'ir-name))))
-  (dotimes (i (unsafe/cast i32 (count g-ctm-globals)))
-    (conj g-ct-mirror-defined (-> (invoke g-ctm-globals i:usize) (_ 'ir-name))))
+      (jit-add-module (string-as-view irs) line)))
+  (doseq (def g-ctm-defs)
+    (conj g-ct-mirror-defined (-> def (_ 'ir-name))))
+  (doseq (global g-ctm-globals)
+    (conj g-ct-mirror-defined (-> global (_ 'ir-name))))
   (inc! g-ct-mirror-count)
   ; §5.7: "called once, before the first expansion that needs it" — here, since
   ; the module is added and the caller's lookup is next.
@@ -19140,8 +19111,8 @@
   (set! g-ctm-seen (new (Vector Symbol) g-arena))
   (set! g-ctm-globals (new (Vector &ProgGlobal) g-arena))
   (set! g-ctm-gdecls (new (Vector &ProgGlobal) g-arena))
-  (dotimes (i (unsafe/cast i32 (count roots)))
-    (when (= (ct-mirror-classify (invoke roots i:usize)) 0) (return 0)))
+  (doseq (root roots)
+    (when (= (ct-mirror-classify root) 0) (return 0)))
   ; The worklists ARE the chosen lists, and the initializer IR is more text to
   ; walk — a global it reads must be defined here too, so all three iterate.
   (let ((initir String) (make String)
@@ -19200,7 +19171,8 @@
   ; stale offsets, not corrupt ones. It reaches the same end by its own route
   ; (repl-preamble-declare-progdefn) and must not grow a second one.
   (when (!= g-resolve 0)
-    (dotimes (i (count roots)) (resolve-mint-reach (roots i))))
+    (doseq (r roots)
+      (resolve-mint-reach r)))
   (when (!= g-interactive 0) (return 1))
   (when (= (count roots) 0) (return 1))
   ; §5.9: every span in `g-def-buf` was ABI-lowered for `g-target`, and the
@@ -19220,7 +19192,8 @@
         r:i32 (ct-mirror-flush-1 roots line))
     (when (!= g-resolve 0)
       (resolve-mirror-leave)
-      (dotimes (i (count g-ctm-defs)) (resolve-mint-reach ((invoke g-ctm-defs (as usize i)) 'ir-name))))
+      (doseq (def g-ctm-defs)
+        (resolve-mint-reach (def 'ir-name))))
     (set! g-ctm-defs sd)
     (set! g-ctm-decls sdc)
     (set! g-ctm-seen ss)
@@ -19549,14 +19522,15 @@
 
 ; Does a macro body name a type query anywhere? Over-approximate: deferring costs nothing.
 (defn node-queries-types? (n:?&Node):bool
+  (when (= null n) (return false))
   (case (node-kind n)
-    NODE-SYM
-      (let (s:&Node (unsafe/cast &Node n))
-        (return (or (= s 'struct-fields) (= s 'type-name) (= s 'conforms?))))
-    NODE-LIST
-      (dotimes (i (node-len n))
-        (when (node-queries-types? (as ?&Node (node-at n i))) (return true)))
-    0)
+     NODE-SYM
+        (let (s:&Node (unsafe/cast &Node n))
+          (return (or (= s 'struct-fields) (= s 'type-name) (= s 'conforms?))))
+     NODE-LIST
+        (doseq (nd n)
+          (when (node-queries-types? nd) (return true)))
+     0)
   (return false))
 
 (defn emit-defmacro (form:?&Node):void
@@ -19976,28 +19950,27 @@
   (let (cc:&Node (unsafe/cast &Node call))
     (when (< (node-len cc) 3)
       (die-at (cc 'line) "macrolet: expects a binding list and at least one body form"))
-    (let (binds:ptr (node-at cc 1))
+    (let (binds:&Node (node-at. cc 1))
       (when (not (node-is-list binds))
         (die-at (cc 'line) "macrolet: bindings must be a list"))
-      (let (nb:i32 (node-len binds))
-        (dotimes (i nb)
-          (macrolet-bind (as ?&Node (node-at binds i)) (cc 'line)))
+      (doseq (b binds)
+        (macrolet-bind (as ?&Node b) (cc 'line)))
         ; The body emits as a `do`: same value, same want re-arm for the tail.
-        (let (last:&Val (alloc-val ty-void "")
-              my-want:ptr g-want-type
-              bi:i32 2)
-          (while (< bi (node-len cc))
-            (let (cur:ptr (node-at cc bi))
-              (when (= bi (- (node-len cc) 1))
-                (set! g-want-type my-want)
-                (set! cur (union-target-rewrite cur my-want)))
-              (set! last (emit-node cur scope)))
-            (inc! bi))
+      (let (last:&Val (alloc-val ty-void "")
+            my-want:ptr g-want-type
+            bi:i32 2)
+        (while (< bi (node-len cc))
+          (let (cur:ptr (node-at cc bi))
+            (when (= bi (- (node-len cc) 1))
+              (set! g-want-type my-want)
+              (set! cur (union-target-rewrite cur my-want)))
+            (set! last (emit-node cur scope)))
+          (inc! bi))
           ; Pop innermost-first, restoring any outer binding of the same name.
-          (dotimes (i nb)
-            (remove-at g-macrolet-stack
-                       (as usize (- (unsafe/cast i32 (count g-macrolet-stack)) 1))))
-          (return last))))))
+        (dotimes (i (node-len binds))
+          (remove-at g-macrolet-stack
+                     (as usize (- (unsafe/cast i32 (count g-macrolet-stack)) 1))))
+        (return last)))))
 
 ; ============================================================
 ; String table emission
@@ -20069,7 +20042,7 @@
 ; import's sink (design/stage20-macros/string-table-per-module.md §6.1, §8.2).
 (defn emit-string-table (out:&String sections:i32 from:i32 (refd ?&(Vector i32))):void
   (let (any:i32 0)
-    (doseq (sl g-strs (VecIter &StrLit))
+    (doseq (sl g-strs)
       (when (and (>= (sl 'id) from) (!= (str-ref-live refd (sl 'id)) 0))
         (set! any 1)
         (let (ir-len:i32 (+ (sl 'len) 1))
@@ -20102,13 +20075,13 @@
 (defn emit-deferror-table (out:&String):void
   ; count == 1 means only the reserved placeholder (no real deferrors).
   (when (and (= (count g-deferror-name-sids) 1) (= g-err-table-used 0)) (return))
-  (let (n:i32 (unsafe/cast i32 (count g-deferror-name-sids)))
+  (let (n:usize (count g-deferror-name-sids))
     (emit out "@nuc_err_names = internal constant [" n " x ptr] [")
     (dotimes (i n)
       (when (> i 0) (emit out ", "))
       (if (= i 0)
           (emit out "ptr null")
-          (emit out "ptr @.str." (invoke g-deferror-name-sids i:usize))))
+          (emit out "ptr @.str." (invoke g-deferror-name-sids i))))
     (emit out "]")
     (when (!= g-elf-sections 0)
       (emit out ", section \".rodata.nuc_err_names\""))
@@ -20118,7 +20091,7 @@
       (when (> i 0) (emit out ", "))
       (if (= i 0)
           (emit out "ptr null")
-          (emit out "ptr @.str." (invoke g-deferror-msg-sids i:usize))))
+          (emit out "ptr @.str." (invoke g-deferror-msg-sids i))))
     (emit out "]")
     (when (!= g-elf-sections 0)
       (emit out ", section \".rodata.nuc_err_messages\""))
@@ -20324,9 +20297,12 @@
   (let (f:&Node (unsafe/cast &Node form)
         out:&Node (node-list-new (f 'line))
         changed:bool false)
-    (dotimes (i (node-len form))
-      (let (e:?&Node (node-at form i)
-            d:ptr (if (= i 0) (as ptr e) (desugar-slot (slot-of-elem SLOT-TOP form i) e (f 'line))))
+    (doseq-index (i e f)
+      (let (d:ptr (if (= i 0)
+                    (as ptr e)
+                    (desugar-slot (slot-of-elem SLOT-TOP form i)
+                                  e
+                                  (f 'line))))
         (when (!= d (as ptr e)) (set! changed true))
         (node-push out (as ?&Node d))))
     (when changed (return (as ptr out)))
@@ -21916,23 +21892,22 @@
 (defn emit-toplevel-macrolet (forms:?&Node i:i32 f:&Node):i32
   (when (< (node-len (as ptr f)) 3)
     (die-at (f 'line) "macrolet: expects a binding list and at least one body form"))
-  (let (binds:ptr (node-at f 1))
+  (let (binds:&Node (node-at. f 1))
     (when (not (node-is-list binds))
       (die-at (f 'line) "macrolet: bindings must be a list"))
-    (let (nb:i32 (node-len binds))
-      (dotimes (i nb)
-        (macrolet-bind (as ?&Node (node-at binds i)) (f 'line)))
-      (let (cnt:&Node (alloc-node))
-        (set-fields! cnt
-                     'kind NODE-INT
-                     'line (f 'line)
-                     'i    (as i64 nb))
-        (late-prescan (node-rest (node-rest f)) (f 'line))
-        (toplevel-splice forms i
-                         (node-rest (node-rest f))
-                         (as &Node
-                             (node-list2 (as &Node (intern-node (symbol-intern "__macrolet-end")))
-                               cnt (f 'line)))))))
+    (doseq (b binds)
+      (macrolet-bind b (f 'line)))
+    (let (cnt:&Node (alloc-node))
+      (set-fields! cnt
+                   'kind NODE-INT
+                   'line (f 'line)
+                   'i    (as i64 (node-len binds)))
+      (late-prescan (node-rest (node-rest f)) (f 'line))
+      (toplevel-splice forms i
+                       (node-rest (node-rest f))
+                       (as &Node
+                           (node-list2 (as &Node (intern-node (symbol-intern "__macrolet-end")))
+                                       cnt (f 'line))))))
   (return 1))
 
 (defn toplevel-expand-macro (forms:?&Node i:i32 f:&Node h:Symbol):i32
@@ -21988,19 +21963,19 @@
 ; name may arrive.
 (defn late-defined-types (forms:?&Node names:&(Vector Symbol)):bool
   (let (imports:bool false)
-    (dotimes (i (node-len forms))
-      (let (f:?&Node (as ?&Node (node-at forms i)))
-        (when (and (= (node-kind f) NODE-LIST) (>= (node-len f) 2))
-          (let (h:Symbol (qq-head (unsafe/cast &Node f)))
-            (when (import-head? h) (set! imports true))
-            (when (contains? TYPE-DEFINERS (symbol-as-view h))
-              (let (k:i32 1)
-                (while (and (< k (node-len f)) (= (node-kind (node-at f k)) NODE-KEYWORD))
-                  (inc! k))
-                (let (n:?&Node (as ?&Node (node-at f k)))
-                  (when (= (node-kind n) NODE-LIST) (set! n (as ?&Node (node-at n 0))))
-                  (when (= (node-kind n) NODE-SYM)
-                    (conj names (defn-name-only n))))))))))
+    (when (= null forms) (return false))
+    (doseq (f forms)
+      (when (and (= (node-kind f) NODE-LIST) (>= (node-len f) 2))
+        (let (h:Symbol (qq-head (unsafe/cast &Node f)))
+          (when (import-head? h) (set! imports true))
+          (when (contains? TYPE-DEFINERS (symbol-as-view h))
+            (let (k:i32 1)
+              (while (and (< k (node-len f)) (= (node-kind (node-at f k)) NODE-KEYWORD))
+                (inc! k))
+              (let (n:?&Node (as ?&Node (node-at f k)))
+                (when (= (node-kind n) NODE-LIST) (set! n (as ?&Node (node-at n 0))))
+                (when (= (node-kind n) NODE-SYM)
+                  (conj names (defn-name-only n)))))))))
     (return imports)))
 
 ; ============================================================
@@ -22028,23 +22003,24 @@
         ; Hygiene and a qualifier both prefix the name a defn was written under.
         (match (strview-rfind-byte &sv 47)
           (none 0)
-          ((some i) (reach-name r (symbol-intern (strview-drop-bytes sv (+ i (as usize 1))))))))
+          ((some i) (reach-name r (symbol-intern (strview-drop-bytes sv (+ i 1)))))))
     NODE-LIST
       (cond
         (= (node-at n 0) 'quote) 0
-        (= (node-at n 0) 'quasiquote) (reach-walk-template r (as ?&Node (node-at n 1)))
-        true (dotimes (i (node-len n))
-               (reach-walk r (as ?&Node (node-at n i)))))
+        (= (node-at n 0) 'quasiquote) (reach-walk-template r (node-at n 1))
+        true (doseq (nd n)
+               (reach-walk r nd)))
     0))
 
 ; A template runs nowhere until it's expanded, and the expansion is walked then.
 ; Only what it unquotes runs inside the macro.
 (defn reach-walk-template (r:&MacroReach n:?&Node):void
+  (when (= null n) (return))
   (when (= (node-kind n) NODE-LIST)
     (if (or (= (node-at n 0) 'unquote) (= (node-at n 0) 'unquote-splice))
       (reach-walk r (as ?&Node (node-at n 1)))
-      (dotimes (i (node-len n))
-        (reach-walk-template r (as ?&Node (node-at n i)))))))
+      (doseq (nd n)
+        (reach-walk-template r nd)))))
 
 (defn reach-drain (r:&MacroReach):void
   (while (> (count (r 'work)) (as usize 0))
@@ -22225,15 +22201,17 @@
 (defn waiting-released (r:&MacroReach waiting:&Node):&Node
   (let (out:&Node (node-list-new 0)
         keep:&Node (node-list-new 0))
-    (dotimes (i (node-len waiting))
-      (let (f:&Node (unsafe/cast &Node (node-at waiting i))
-            h:Symbol (qq-head f))
+    (doseq (f waiting)
+      (let (h:Symbol (qq-head f))
         (if (and (or (= h "defn") (= h "defn-"))
                  (contains? (r 'hit) (defn-name-only (as ?&Node (node-at f 1))))
                  (= (defn-is-generic-template f) 0))
           (node-push out f)
           (node-push keep f))))
-    (set-fields! waiting 'elems (keep 'elems) 'len (keep 'len) 'cap (keep 'cap))
+    (set-fields! waiting
+      'elems (keep 'elems)
+      'len (keep 'len)
+      'cap (keep 'cap))
     (return out)))
 
 ; A by-value field needs its struct laid out, in whatever order they waited.
@@ -22545,10 +22523,10 @@
               ; the outer one — the same pop `emit-macrolet` performs. Bounded by
               ; the stack rather than trusting the count: the name is reserved,
               ; but a hand-written one must not underflow.
-              (dotimes (i (unsafe/cast i32 ((unsafe/cast &Node (node-at f 1)) 'i)))
+              (dotimes (i ((node-at. f 1) 'i))
                 (when (!= (count g-macrolet-stack) 0)
                   (remove-at g-macrolet-stack
-                             (as usize (- (unsafe/cast i32 (count g-macrolet-stack)) 1)))))
+                             (- (count g-macrolet-stack) 1))))
             (set! redo (toplevel-expand-macro forms fi f h)))
           (resolve-pop-to rsd)
           (when (import-head? h) (pending-retry))
@@ -22804,8 +22782,8 @@
       (return (symbol-intern candidate))))
   ; Try -I include paths
   (do
-    (dotimes (j (unsafe/cast i32 (count g-include-paths)))
-      (let (candidate:StrView (fstr (invoke g-include-paths (as usize j)) "/" filename))
+    (doseq (path g-include-paths)
+      (let (candidate:StrView (fstr path "/" filename))
         (when (!= (file-exists candidate) 0)
           (return (symbol-intern candidate))))))
   ; Ahead of $NUCLEUS_LIB so a compiler finds its own stdlib, not another build's.
@@ -22881,9 +22859,9 @@
   (when (= (count g-ct-source-roots) 0) (return (symbol-none)))
   (let (nv:StrView (symbol-as-view name)
         root:StrView (match (strview-find-byte &nv 46) ((some at) (strview-take-bytes nv at)) (none nv)))
-    (dotimes (i (count g-ct-source-roots))
-      (when (= (symbol-as-view (invoke g-ct-source-roots i)) root)
-        (let (candidate:StrView (fstr (invoke g-ct-source-dirs i) "/" rel ".nuc"))
+    (doseq-index (i r g-ct-source-roots)
+      (when (= (symbol-as-view r) root)
+        (let (candidate:StrView (fstr (g-ct-source-dirs i) "/" rel ".nuc"))
           (when (!= (file-exists candidate) 0)
             (let (p:Symbol (symbol-intern candidate))
               (when (= (import-list-has g-linked-paths p) 0)
@@ -23426,7 +23404,7 @@
         base:i64 0
         end:i64 n)
     (dotimes (i n)
-      (when (= (symbol-byte-at path (as usize i)) 47)
+      (when (= (symbol-byte-at path i) 47)
         (set! base (+ i 1))))
     (if (!= (str-ends-with path ".nuch") 0)
       (set! end (- end 5))
@@ -23937,10 +23915,10 @@
                 ; turn it back off (last of the pair wins).
                 (when (!= g-elf-sections 0)
                   (command-arg &cmd "-Wl,--gc-sections"))
-                (dotimes (j (unsafe/cast i32 (count g-link-args)))
-                  (command-arg &cmd (symbol-as-view (invoke g-link-args j:usize))))
-                (dotimes (j (count g-creq-libs))
-                  (command-arg &cmd (fstr "-l" (invoke g-creq-libs j))))
+                (doseq (arg g-link-args)
+                  (command-arg &cmd (symbol-as-view arg)))
+                (doseq (lib g-creq-libs)
+                  (command-arg &cmd (fstr "-l" lib)))
                 ; An argv, not a command line: a path with a space in it used to
                 ; be the caller's quoting problem and is now nobody's.
                 (let (rc2:i32 -1
@@ -24010,9 +23988,8 @@
                   (when (not found)
                     (conj &hdrs (c 'hdr))
                     (conj &names (fstr "'" nm "'"))))))))))
-    (dotimes (k (count &hdrs))
-      (let (h:Symbol (invoke &hdrs k)
-            pk:StrView (link-header-package-hint (symbol-as-view h))
+    (doseq-index (k h &hdrs)
+      (let (pk:StrView (link-header-package-hint (symbol-as-view h))
             many:bool (strview-contains pk ", ")
             one:StrView (if (or many (= (pk 'len) 0)) "<package>" pk))
         (eprint "  note: undefined, from the C header \"" h "\": " (invoke &names k)
@@ -24028,28 +24005,30 @@
 ; packages often share one directory, so a holder named like the header's file
 ; (SDL2_mixer for SDL_mixer.h) is the answer when exactly one is.
 (defn link-header-package-hint (h:StrView):StrView
-  (let (held:(Vector StrView) (make (Vector StrView))
-        out:StrView ""
-        named:StrView ""
-        n-named:i32 0
-        stem:StrView (link-name-letters (link-header-stem h)))
+  (with (held:(Vector StrView) (make (Vector StrView))
+         out:StrView           ""
+         named:StrView         ""
+         n-named:i32           0
+         stem:StrView          (link-name-letters (link-header-stem h)))
     (tool-header-holders h &held)
-    (dotimes (i (count &held))
-      (let (p:StrView (invoke &held i))
-        (when (not (sym-vec-has? g-pkg-config-args (symbol-intern p)))
-          (set! out (if (= (out 'len) 0) p (fstr out ", " p)))
-          (when (= (link-name-letters p) stem)
-            (set! named p)
-            (set! n-named (+ n-named 1))))))
-    (drop &held)
+    (doseq (p &held)
+      (when (not (sym-vec-has? g-pkg-config-args (symbol-intern p)))
+        (set! out (if (= (out 'len) 0) p (fstr out ", " p)))
+        (when (= (link-name-letters p) stem)
+          (set! named p)
+          (set! n-named (+ n-named 1)))))
     (when (= n-named 1) (return named))
     (return out)))
 
 ; `h`'s file name without its directory or extension.
 (defn link-header-stem (h:StrView):StrView
   (let (base:StrView h)
-    (match (strview-rfind-byte &h 47) ((some at) (set! base (strview-drop-bytes h (+ at 1)))) (none 0))
-    (match (strview-rfind-byte &base 46) ((some at) (return (strview-take-bytes base at))) (none (return base)))))
+    (match (strview-rfind-byte &h 47)
+      ((some at) (set! base (strview-drop-bytes h (+ at 1))))
+      (none 0))
+    (match (strview-rfind-byte &base 46)
+      ((some at) (return (strview-take-bytes base at)))
+      (none (return base)))))
 
 ; The letters of `v`, lowercased: `SDL2_mixer` and `SDL_mixer` both give sdlmixer.
 (defn link-name-letters (v:StrView):StrView

@@ -326,7 +326,7 @@
 ;     (init v) (conj v 1) (conj v 2)
 ;     (doseq (x v (VecIter i32)) (printf "%d\n" x)))
 (defmacro doseq (binding :rest body)
-  ; binding is (var coll-expr IterType). (iter coll-expr) yields an IterType
+  ; binding is (var coll-expr). (iter coll-expr) yields an iterator
   ; value bound to a fresh typed local `it`; drive (next &it) per step.
   ; The (sym type) list-binding form lets the done-flag gensym skip a colon type.
   (let ((v ?&Node) (ast-at binding 0))
@@ -346,6 +346,40 @@
          (match (next &~it-sym)
            ((some ~var-sym) (do ~@body))
            (none (set! ~done-sym 1)))))))
+
+(defmacro doseq-index (binding :rest body)
+  (let (idx:?&Node (ast-at binding 0)
+        v:?&Node   (ast-at binding 0))
+    (when (or (!= (binding 'kind) NODE-LIST)
+              (!= (ast-len binding) 3)
+              (= idx null)
+              (!= (idx 'kind) NODE-SYM)
+              (= v null)
+              (!= (v 'kind) NODE-SYM))
+      (macro-error binding "doseq-iter: the first argument must be (idx var coll)")))
+  (let (running-sym:ptr (gensym)
+        it-sym:ptr      (gensym)
+        idx-sym:ptr     (ast-at binding 0)
+        var-sym:ptr     (ast-at binding 1)
+        coll-expr:ptr   (ast-at binding 2))
+    `(let (~idx-sym     -1
+           ~it-sym      (iter ~coll-expr)
+           ~running-sym true)
+       (while ~running-sym
+         (match (next &~it-sym)
+           ((some ~var-sym) (do (inc! ~idx-sym)
+                              ~@body))
+           (none (set! ~running-sym false)))))))
+
+(defmacro index-of (sequence elem)
+  (let (ret-sym (gensym)
+        idx-sym (gensym)
+        var-sym (gensym))
+    `(let (~ret-sym -1)
+       (doseq-index (~idx-sym ~var-sym ~sequence)
+         (when (= ~var-sym ~elem)
+           (set! ~ret-sym ~idx-sym)))
+       ~ret-sym)))
 
 ; (doseq-iter (var iter-ref) body...) — iterate a bare iterator REFERENCE.
 ;
