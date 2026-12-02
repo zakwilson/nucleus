@@ -115,23 +115,21 @@
 ; would go stale the moment a later import adds a method to the underlying
 ; generic (`generic-add-method` exists precisely because that happens).
 (defn generic-filter-by-ns (g:&Generic ns:Symbol):?&Generic
-  (let (gg:&Generic g
-        n:i32 (unsafe/cast i32 (count (gg 'methods)))
-        keep:i32 0)
-    (dotimes (i n)
-      (when (method-reachable-as (as &Method (invoke (gg 'methods) i:usize)) ns (gg 'name))
+  (let (n:usize (count (g 'methods))
+        keep:usize 0)
+    (doseq (m (g 'methods))
+      (when (method-reachable-as m ns (g 'name))
         (inc! keep)))
-    (when (= keep 0) (return null))
-    (when (= keep n) (return (as ptr gg)))
-    (let (f:&Generic (generic-alloc (gg 'name)))
+    (when (= keep 0) (return none))
+    (when (= keep n) (return g))
+    (let (f:&Generic (generic-alloc (g 'name)))
       (set-fields! f
-                   'finalized (gg 'finalized)
-                   'mangled   (gg 'mangled)
-                   'ir-prefix (gg 'ir-prefix))
-      (dotimes (i n)
-        (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-          (when (method-reachable-as m ns (gg 'name)) (conj (f 'methods) m))))
-      (return (as ptr f)))))
+                   'finalized (g 'finalized)
+                   'mangled   (g 'mangled)
+                   'ir-prefix (g 'ir-prefix))
+      (doseq (m (g 'methods))
+        (when (method-reachable-as m ns (g 'name)) (conj (f 'methods) m)))
+      (return f))))
 
 ; A method this spelling reaches: through its namespace, or as a conformer's answer
 ; to a protocol method this file can name, which dispatch finds wherever it is defined.
@@ -325,24 +323,20 @@
   (set! (g 'finalized) 0))
 
 (defn generic-remove-method (g:&Generic m:&Method):void
-  (dotimes (i (unsafe/cast i32 (count (g 'methods))))
-    (when (= (as ptr (invoke (g 'methods) i:usize)) (as ptr m))
-      (remove-at (g 'methods) i:usize)
-      (return))))
+  (doseq-index (i mth (g 'methods))
+    (when (= mth m)
+      (remove-at (g 'methods) i:usize))))
 
 ; Remove the first METHOD-USER from generic `g` whose param count and types
 ; match `param-types`/`nparams`. No-op if not found. Called by the REPL to
 ; evict the old method entry before re-prescan'ing a redefined defn, so that
 ; finalize-generics does not see a duplicate-signature pair.
 (defn generic-remove-matching-user-method (g:&Generic param-types:ptr nparams:i32):void
-  (let (gg:&Generic g)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (let (mi:&Method (as &Method (invoke (gg 'methods) i:usize)))
-        (when (and (= (mi 'kind) METHOD-USER)
-                   (= (mi 'num-params) nparams)
-                   (!= (params-key-eq (mi 'param-types) param-types nparams) 0))
-          (remove-at (gg 'methods) i:usize)
-          (return))))))
+  (doseq-index (i m (g 'methods))
+    (when (and (= (m 'kind) METHOD-USER)
+               (= (m 'num-params) nparams)
+               (!= (params-key-eq (m 'param-types) param-types nparams) 0))
+      (remove-at (g 'methods) i:usize))))
 
 ; Seed the operator family as intrinsic generics. Each intrinsic method defers
 ; to emit-binop (which performs the numeric type selection), so operator IR is
@@ -356,14 +350,14 @@
 ; `ns-ir-prefix`.
 (defn build-generics ():&(Vector &Generic)
   (let (v:&(Vector &Generic) (new (Vector &Generic) g-arena))
-    (doseq (bop g-binops (VecIter &BinOp))
+    (doseq (bop g-binops)
            (let (g:&Generic (generic-alloc (bop 'name))
                  m:&Method (new Method g-arena))
       (set-fields! m
                    'param-types null
                    'num-params  2
                    'ret-type    null
-                   'has-rest    0
+                   'has-rest    false
                    'variadic    0
                    'kind        METHOD-INTRINSIC
                    'ir-name     (symbol-none)
@@ -572,13 +566,11 @@
 ; that `set-ir-prefix` to the same string genuinely share one symbol space, and
 ; that is exactly when their same-named methods must take mangled names.
 (defn generic-user-methods-with-prefix (g:&Generic prefix:Symbol):i32
-  (let (gg:&Generic g
-        n:i32 0)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (method-ir-prefix g m) prefix))
-          (inc! n))))
+  (let (n:i32 0)
+    (doseq (m (g 'methods))
+      (when (and (= (m 'kind) METHOD-USER)
+                 (= (method-ir-prefix g m) prefix))
+        (inc! n)))
     (return n)))
 
 ; Stage 16 SE-2: the REFERENCE side, and it must not answer with a want-stamped
@@ -589,30 +581,28 @@
 (defn generic-find-method-exact (g:?&Generic param-types:ptr nparams:i32):?&Method
   (let (exact:?&Method (generic-find-method-key g param-types nparams))
     (when (!= exact null) (return exact)))
-  (let (gg:ptr:Generic g)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-        ; A stamp is its template's answer for exactly its own arguments.
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (m 'origin-template) null)
-                   (= (m 'num-params) nparams)
-                   (!= (params-type-eq (m 'param-types) param-types nparams) 0)
-                   (= (method-is-want-stamped m) 0))
-          (return (as ptr m)))))
-    (return null)))
+  (when-some (gg g)
+    (doseq (m (gg 'methods))
+      ; A stamp is its template's answer for exactly its own arguments.
+      (when (and (= (m 'kind) METHOD-USER)
+                 (= (m 'origin-template) null)
+                 (= (m 'num-params) nparams)
+                 (!= (params-type-eq (m 'param-types) param-types nparams) 0)
+                 (= (method-is-want-stamped m) 0))
+        (return m))))
+  (return null))
 
 ; The DEFINITION side's half: nullability included, so a memo or a duplicate check
 ; never takes `(ptr ?&Q)` for `(ptr &Q)`.
 (defn generic-find-method-key (g:?&Generic param-types:ptr nparams:i32):?&Method
-  (let (gg:ptr:Generic g)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (m 'num-params) nparams)
-                   (!= (params-key-eq (m 'param-types) param-types nparams) 0)
-                   (= (method-is-want-stamped m) 0))
-          (return (as ptr m)))))
-    (return null)))
+  (when-some (gg g)
+    (doseq (m (gg 'methods))
+      (when (and (= (m 'kind) METHOD-USER)
+                 (= (m 'num-params) nparams)
+                 (!= (params-key-eq (m 'param-types) param-types nparams) 0)
+                 (= (method-is-want-stamped m) 0))
+        (return m))))
+  (return null))
 
 ; The CALL-side companion, and only that: a second pass that also accepts an
 ; lvalue struct argument at a pointer-to-that-struct parameter, mirroring
@@ -620,31 +610,29 @@
 ; will pick. Never used on the definition side, where `(name, param-types)` must
 ; stay an exact key.
 (defn generic-find-method-accepting (g:?&Generic param-types:ptr nparams:i32):?&Method
-  (let (gg:ptr:Generic g)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (m 'num-params) nparams)
-                   (!= (params-accept-args (m 'param-types) param-types nparams (!= (m 'origin-template) null)) 0)
-                   (= (method-is-want-stamped m) 0))
-          (return (as ptr m)))))
-    (return null)))
+  (when-some (gg g)
+    (doseq (m (gg 'methods))
+      (when (and (= (m 'kind) METHOD-USER)
+                 (= (m 'num-params) nparams)
+                 (!= (params-accept-args (m 'param-types) param-types nparams (!= (m 'origin-template) null)) 0)
+                 (= (method-is-want-stamped m) 0))
+        (return m))))
+  (return null))
 
 ; The other half of that split: the want-stamped instance whose RETURN type is
 ; `ret` as well. Asked by the monomorphizer's memo probe and by `defn-ir-name`,
 ; both of which are naming a definition and therefore hold the whole key.
 (defn generic-find-want-stamp (g:?&Generic param-types:ptr nparams:i32 ret:?&Type):?&Method
   (when (= ret null) (return null))
-  (let (gg:ptr:Generic g)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (m 'num-params) nparams)
-                   (!= (params-key-eq (m 'param-types) param-types nparams) 0)
-                   (!= (method-is-want-stamped m) 0)
-                   (!= (type-eq (m 'ret-type) ret) 0))
-          (return (as ptr m)))))
-    (return null)))
+  (when-some (gg g)
+    (doseq (m (gg 'methods))
+      (when (and (= (m 'kind) METHOD-USER)
+                 (= (m 'num-params) nparams)
+                 (!= (params-key-eq (m 'param-types) param-types nparams) 0)
+                 (!= (method-is-want-stamped m) 0)
+                 (!= (type-eq (m 'ret-type) ret) 0))
+        (return m))))
+  (return null))
 
 ; Stage 15 W9 item 35: the exact-signature method DEFINED BY namespace `ns`.
 ;
@@ -659,20 +647,19 @@
 ; which method to CALL, and answers with the visibility filter (item 43) plus
 ; ordinary overload resolution.
 (defn generic-find-method-exact-in-ns (g:?&Generic param-types:ptr nparams:i32 ns:Symbol):?&Method
-  (let (gg:ptr:Generic g)
-    (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (m 'num-params) nparams)
-                   (!= (method-in-ns m ns) 0)
-                   (!= (params-key-eq (m 'param-types) param-types nparams) 0)
-                   (= (method-is-want-stamped m) 0))
-          (return (as ptr m)))))
+  (when-some (gg g)
+    (doseq (m (gg 'methods))
+      (when (and (= (m 'kind) METHOD-USER)
+                 (= (m 'num-params) nparams)
+                 (!= (method-in-ns m ns) 0)
+                 (!= (params-key-eq (m 'param-types) param-types nparams) 0)
+                 (= (method-is-want-stamped m) 0))
+        (return m))))
     ; No method of this namespace has that signature: fall back to the unfiltered
     ; answer, which is what every caller got before. The fallback cannot
     ; reintroduce the collision above — that one needs TWO namespaces to own the
     ; signature, and then each finds its own on the first pass.
-    (return (generic-find-method-exact g param-types nparams))))
+  (return (generic-find-method-exact g param-types nparams)))
 
 ; Stage 11 T4: would a *generic* (METHOD-GENERIC) method of `g` resolve for the
 ; concrete `param-types`? Mirrors generic-resolve's tier-1 — bind the tyvars, then
@@ -688,50 +675,48 @@
 ; generic-method-bind so a literal argument defers to :where assoc-recovery here
 ; exactly as it does on the emit side (node-type↔emit-node lockstep; otherwise
 ; node-type-call's probe below dies on a widened call before emission ever runs).
-(defn generic-binds-for (g:?&Generic param-types:ptr nparams:i32 out-ret:&ptr line:i32 arg-nodes:ptr):i32
-  (let (gg:ptr:Generic g)
-    (dotimes (j (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) j:usize)))
-        (when (= (m 'kind) METHOD-GENERIC)
-          (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
-            (when (and (= (m 'num-params) nparams)
-                       (!= (generic-method-bind (as ptr m) param-types nparams bound null arg-nodes) 0))
-              (when (!= (generic-constraints-ok (as ptr m) bound line) 0)
+(defn generic-binds-for (g:?&Generic param-types:ptr nparams:i32 out-ret:&ptr line:i32 arg-nodes:ptr):bool
+  (when-some (gg g)
+    (doseq (m (gg 'methods))
+      (when (= (m 'kind) METHOD-GENERIC)
+        (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
+          (when (and (= (m 'num-params) nparams)
+                     (!= (generic-method-bind m param-types nparams bound null arg-nodes) 0))
+            (when (!= (generic-constraints-ok m bound line) 0)
                 ; Resolve the bound return type from the method's return spelling
                 ; (mirrors abstract-call-via-generic): a bare tyvar return picks
                 ; its bound Type*, otherwise parse the (already-concrete) spelling.
                 ; Shared with the adapted-template path (LW-2) via method-bound-ret-type.
-                (set! @out-ret (method-bound-ret-type (as ptr m) bound line))
-                (return 1)))))))
-    (return 0)))
+              (set! @out-ret (method-bound-ret-type m bound line))
+              (return true)))))))
+  (return false))
 
 ; Fixed parameter count of a defn param list: the raw count, minus one if a
 ; :rest marker is present (the marker itself is not a parameter).
 (defn defn-params-count (params-node:?&Node):i32
-  (let (nraw:i32 (node-len params-node)
-        n:i32 (node-len params-node)
+  (let (n:i32 (node-len params-node)
         va-at:i32 (varargs-marker-at params-node))
     (when (>= va-at 0) (return va-at))
-    (dotimes (i nraw)
+    (when (= null params-node) (return 0))
+    (doseq (sp params-node)
       ; W5f: a malformed parameter may be NULL (an empty list `()` reads as a
       ; null node). `marker-named?` is null-safe; the located diagnostic for a
       ; malformed parameter is emit-defn's job, not this counter's.
-      (let (sp:?&Node (as ?&Node (node-at params-node i)))
-        (when (marker-named? sp :rest) (set! n (- n 1)))
-        (when (marker-named? sp :optional) (set! n (- n 1)))))
+      (when (marker-named? sp :rest) (set! n (- n 1)))
+      (when (marker-named? sp :optional) (set! n (- n 1))))
     (return n)))
 
 ; Does a defn param list carry a `:rest` marker? The two registration sites used
 ; to infer this from `(< (defn-params-count …) (node-len …))`, which is equally
 ; true of an `:optional` list — so every `:optional` defn registered has-rest = 1
 ; and its Method was skipped by the widening tiers (keyword-markers.md §7).
-(defn defn-params-has-rest (params-node:?&Node):i32
-  (let (found:i32 0)
-    (dotimes (i (node-len params-node))
+(defn defn-params-has-rest (params-node:?&Node):bool
+  (when (= null params-node) (return false))
+  (let (found:bool false)
+    (doseq (sp params-node)
       ; W5f: see defn-params-count — a NULL (empty-list) parameter is not a
       ; marker and must not be dereferenced during the prescan.
-      (let (sp:?&Node (as ?&Node (node-at params-node i)))
-        (when (marker-named? sp :rest) (set! found 1))))
+      (when (marker-named? sp :rest) (set! found true)))
     (return found)))
 
 ; The `:optional` count and default-expression array of a defn param list —
@@ -769,21 +754,21 @@
 
 ; `line` is blamed for a colon-spelled parameter, whose interned symbol has none.
 (defn defn-params-to-types-at (params-node:?&Node line:i32):ptr
-  (let (va-at:i32 (varargs-marker-at params-node)
-        nraw:i32 (if (>= va-at 0) va-at (node-len params-node))
-        has-rest:i32 0
-        rest-idx:i32 -1
-        opt-idx:i32 -1)
+  (let (va-at:i32     (varargs-marker-at params-node)
+        nraw:i32      (if (>= va-at 0) va-at (node-len params-node))
+        has-rest:bool false
+        rest-idx:i32  -1
+        opt-idx:i32   -1)
     (dotimes (si nraw)
       ; W5f: see defn-params-count — a NULL (empty-list) parameter is not a
       ; marker and must not be dereferenced during the prescan.
       (let (sp:?&Node (as ?&Node (node-at params-node si)))
         (when (marker-named? sp :rest)
-          (set! has-rest 1)
+          (set! has-rest true)
           (set! rest-idx si))
         (when (marker-named? sp :optional) (set! opt-idx si))))
     (let (nparams:i32 nraw)
-      (when (!= has-rest 0) (set! nparams (- nparams 1)))
+      (when has-rest (set! nparams (- nparams 1)))
       (when (!= opt-idx -1) (set! nparams (- nparams 1)))
       (let (ptypes:ptr null)
         (when (> nparams 0)
@@ -791,7 +776,7 @@
         (let (di:i32 0)
           (dotimes (i nraw)
             (let (skip:i32 0)
-              (when (and (!= has-rest 0) (= i rest-idx)) (set! skip 1))
+              (when (and has-rest (= i rest-idx)) (set! skip 1))
               (when (= i opt-idx) (set! skip 1))
               (when (= skip 0)
                 (let (p:ptr (node-at params-node i)
@@ -809,7 +794,7 @@
                                   (extract-name-and-type spec (as &Symbol &pn)
                                                          (node-line spec line))))
                     (when (= pty null) (set! pty ty-i32))
-                    (when (and (!= has-rest 0) (= di (- nparams 1)))
+                    (when (and has-rest (= di (- nparams 1)))
                       (set! pty ty-ptr))
                     (set! (aref (unsafe/cast &ptr ptypes) di) pty)
                     (inc! di))))))
@@ -819,7 +804,7 @@
 ; from prescan-defn-signatures; mangling/scope binding is decided later by
 ; finalize-generics once the full method set per name is known.
 (defn generic-register-method (fname:Symbol ret:?&Type param-types:ptr nparams:i32
-                                   has-rest:i32 variadic:i32 body:?&Node):&Method
+                                   has-rest:bool variadic:i32 body:?&Node):&Method
   ; Stage 15 W5e: a private definer in the default `user` namespace registers
   ; under its file's implicit-namespace key, so two files' private `helper`s are
   ; two Generics and neither the duplicate-signature check nor dispatch ever sees
@@ -976,10 +961,9 @@
 ; A late overload makes a solitary name registry-dispatched. Its solitary binding
 ; goes, so a value reference behaves as it would for hand-written overloads.
 (defn generic-unbind-solitary (gg:&Generic):void
-  (dotimes (k (unsafe/cast i32 (count (gg 'methods))))
-    (let (m:&Method (as &Method (invoke (gg 'methods) (as usize k))))
-      (when (and (= (m 'ir-fixed) 0) (not (symbol-none? (m 'ir-name))))
-        (scope-unbind-ir g-globals (symbol-as-view (m 'ir-name)))))))
+  (doseq (m (gg 'methods))
+    (when (and (= (m 'ir-fixed) 0) (not (symbol-none? (m 'ir-name))))
+      (scope-unbind-ir g-globals (symbol-as-view (m 'ir-name))))))
 
 ; Decide mangling for every not-yet-finalized user generic. A solitary concrete
 ; name keeps its unmangled @name and is bound in g-globals (so forward references
@@ -1143,7 +1127,7 @@
       (when (not joins) (return false))
       (when (and (!= (gg 'finalized) 0) (= (gg 'mangled) 0))
         (generic-unbind-solitary gg))
-      (let (m:&Method (generic-register-method fname ret ptypes nparams 0 variadic null))
+      (let (m:&Method (generic-register-method fname ret ptypes nparams false variadic null))
         (set-fields! m
                      'ir-name  irn
                      'ir-fixed 1
@@ -1227,7 +1211,7 @@
   (return null))
 
 (defn method-may-take (m:&Method nargs:i32):bool
-  (when (or (!= (m 'has-rest) 0) (!= (m 'variadic) 0)) (return true))
+  (when (or (m 'has-rest) (!= (m 'variadic) 0)) (return true))
   (when (and (!= (m 'fn-type) null) (!= (-> (m 'fn-type) (_ 'nopt)) 0)) (return true))
   (return (= (m 'num-params) nargs)))
 
@@ -1342,8 +1326,8 @@
 ; the parallel array of argument source nodes (or null) used to spot literals.
 (defn generic-resolve (g:?&Generic argtypes:ptr arg-nodes:ptr nargs:i32 line:i32 want:?&Type
                        scope:?&Scope):&Method
-  (let (gg:ptr:Generic g
-        infer-tyvar:Symbol (symbol-none)
+  (when (= null g) (die-at line "called generic-resolve without a generic"))
+  (let (infer-tyvar:Symbol (symbol-none)
         constraint-fail:i32 0)
     (when-some (m (generic-resolve-tiers g argtypes arg-nodes nargs line want
                                          &infer-tyvar &constraint-fail))
@@ -1357,22 +1341,22 @@
           (return m))))
     (when-some (cm (generic-c-fallback (unsafe/cast &Generic g) nargs))
       (return cm))
-    (let (bsaved:BindCall (bind-call-arm (gg 'name) line))
-      (refuse-unknown-where gg nargs)
+    (let (bsaved:BindCall (bind-call-arm (g 'name) line))
+      (refuse-unknown-where g nargs)
       (set! g-bind-call bsaved))
     (when (= (symbol-none? infer-tyvar) false)
       (die-at line
-        (fstr "cannot infer type variable '" infer-tyvar "' for '" (gg 'name)
-              "': no expected type at this position — annotate the binding")))
+              (fstr "cannot infer type variable '" infer-tyvar "' for '" (g 'name)
+                    "': no expected type at this position — annotate the binding")))
     (when (!= constraint-fail 0)
       (die-at line
-        (fstr "no matching method for '" (gg 'name)
-              "': arguments do not satisfy the required protocol constraint")))
-    (die-at line (fstr "no matching method for overloaded '" (gg 'name)
+              (fstr "no matching method for '" (g 'name)
+                    "': arguments do not satisfy the required protocol constraint")))
+    (die-at line (fstr "no matching method for overloaded '" (g 'name)
                        "' with argument types (" (arg-type-spellings argtypes nargs) ")"
-                       (unreachable-method-note gg argtypes nargs)
-                       (const-receiver-note gg argtypes nargs)
-                       (candidate-notes gg argtypes arg-nodes nargs line)))))
+                       (unreachable-method-note g argtypes nargs)
+                       (const-receiver-note g argtypes nargs)
+                       (candidate-notes g argtypes arg-nodes nargs line)))))
 
 ; Does any method of the generic named `name`, reachable or not, come from `ns`?
 (defn generic-has-ns-method (name:Symbol ns:Symbol):bool
@@ -1497,7 +1481,7 @@
     (return (arg-adapts at pt is-lit is-flit))))
 
 (defn arity-reason (m:&Method nargs:i32):StrView
-  (when (or (!= (m 'has-rest) 0) (= (m 'num-params) nargs)) (return ""))
+  (when (or (m 'has-rest) (= (m 'num-params) nargs)) (return ""))
   (return (fstr "takes " (m 'num-params) " arguments, not " nargs)))
 
 ; A concrete method's reasons for the arguments after the first. Its implicit
@@ -1599,14 +1583,13 @@
         (dotimes (i (m 'num-params))
           (str-into acc " " (type-display (aref (unsafe/cast &ptr (m 'param-types)) i))))
         (str-into acc "):" (type-display (m 'ret-type))))
-      (let (params-node:?&Node (node-at (m 'body) 2)
+      (let (params-node:&Node (node-at. (m 'body) 2)
             ntv:i32 (m 'num-tyvars)
             all:bool (= (count-bound bound ntv) ntv)
             tl:i32 (method-text-line m line)
             here:NameEnv (method-env-enter m))
-        (dotimes (i (m 'num-params))
-          (let (pn:?&Node (node-at params-node i)
-                tn:?&Node (binding-type-node pn))
+        (doseq (pn params-node)
+          (let (tn:?&Node (binding-type-node pn))
             (str-into acc " " (param-name-display pn) ":")
             (if all
               (str-into acc (type-display (resolve-param-type-bound tn (m 'tyvars) bound ntv tl)))
@@ -1627,38 +1610,36 @@
 
 ; Notes for a failed overloaded call: each method that takes the first argument
 ; and why the rest do not fit; failing any, one that takes it only by address.
-(defn candidate-notes (g:ptr:Generic argtypes:ptr arg-nodes:ptr nargs:i32 line:i32):StrView
+(defn candidate-notes (g:&Generic argtypes:ptr arg-nodes:ptr nargs:i32 line:i32):StrView
   (when (= nargs 0) (return ""))
   (let ((acc String) (str-alloc g-arena "")
         shown:i32 0
         more:i32 0
         by-ref:?&Method null
         by-ref-bound:ptr null)
-    (dotimes (k (unsafe/cast i32 (count (g 'methods))))
-      (let (m:&Method (as &Method (invoke (g 'methods) k:usize)))
-        (when (= (m 'origin-template) null)
-          (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes)))
-                fit:i32 (method-receiver-fit m argtypes bound))
-            (when (and (= fit 2) (= by-ref null))
-              (set! by-ref m)
-              (set! by-ref-bound bound))
-            (when (= fit 1)
-              (if (>= shown 8)
-                (inc! more)
-                (let (why:StrView (if (= (m 'kind) METHOD-USER)
-                                    (user-method-reasons m argtypes arg-nodes nargs)
-                                    (template-method-reasons m argtypes arg-nodes nargs bound line)))
-                  (str-into acc "\n  note: " (method-site m) ": "
-                            (method-signature-display (g 'name) m bound line))
-                  (when (not (str-empty? &why)) (str-into acc " -- " why))
-                  (inc! shown))))))))
+    (doseq (m (g 'methods))
+      (when (= (m 'origin-template) null)
+        (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes)))
+              fit:i32 (method-receiver-fit m argtypes bound))
+          (when (and (= fit 2) (= by-ref null))
+            (set! by-ref m)
+            (set! by-ref-bound bound))
+          (when (= fit 1)
+            (if (>= shown 8)
+              (inc! more)
+              (let (why:StrView (if (= (m 'kind) METHOD-USER)
+                                  (user-method-reasons m argtypes arg-nodes nargs)
+                                  (template-method-reasons m argtypes arg-nodes nargs bound line)))
+                (str-into acc "\n  note: " (method-site m) ": "
+                          (method-signature-display (g 'name) m bound line))
+                (when (not (str-empty? &why)) (str-into acc " -- " why))
+                (inc! shown)))))))
     (when (> more 0) (str-into acc (fstr "\n  note: and " more " more")))
     (when (and (= shown 0) (!= by-ref null))
-      (let (bm:&Method (unsafe/cast &Method by-ref))
-        (str-into acc "\n  note: " (method-site bm) ": "
-                  (method-signature-display (g 'name) bm by-ref-bound line)
-                  " takes the first argument by reference -- "
-                  (address-hint (arg-node-at arg-nodes 0)))))
+      (str-into acc "\n  note: " (method-site by-ref) ": "
+                (method-signature-display (g 'name) by-ref by-ref-bound line)
+                " takes the first argument by reference -- "
+                (address-hint (arg-node-at arg-nodes 0))))
     (return (string-as-view acc))))
 
 ; A `(S …)` literal argument is `(ref S)` over a stack slot, so a by-value `S`
@@ -1745,30 +1726,34 @@
     (resolve-quiet-leave)
     (return r)))
 
-(defn generic-resolve-tiers-in (g:?&Generic argtypes:ptr arg-nodes:ptr nargs:i32 line:i32 want:?&Type
-                             out-infer:&Symbol out-cfail:&i32):?&Method
-  (let (gg:ptr:Generic g
-        found:?&Method null)
+(defn generic-resolve-tiers-in (g:?&Generic argtypes:ptr arg-nodes:ptr
+                                nargs:i32 line:i32 want:?&Type out-infer:&Symbol
+                                out-cfail:&i32):?&Method
+  (when (= null g) (return none))
+  (let (found:?&Method null)
     ; Pass 0 is strict type-eq; pass 1 additionally lets a struct value reach a
     ; pointer-to-that-struct parameter (params-accept-args). Two passes, not one
     ; loosened test, so an exact overload always beats the address adjustment.
     (dotimes (pass 3)
-     (when (= found null)
-      (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-       (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
+      (when (= found null)
+        (doseq (m (g 'methods))
         ; SE-2: tier 0 is `generic-find-method-exact` written out, and it needs
         ; that function's skip for the same reason — a want-stamped instance is
         ; not identified by the argument tuple. Falling through to tier 1 re-binds
         ; it from the want. template-ref-equality.md §5.
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (m 'num-params) nargs)
-                   (!= (case pass
-                         0 (params-key-eq (m 'param-types) argtypes nargs)
-                         1 (if (= (m 'origin-template) null)
-                             (params-type-eq (m 'param-types) argtypes nargs)
-                             0)
-                         (params-accept-args (m 'param-types) argtypes nargs (!= (m 'origin-template) null))) 0)
-                   (= (method-is-want-stamped m) 0))
+          (when (and (= (m 'kind) METHOD-USER)
+                     (= (m 'num-params) nargs)
+                     (!= (case pass
+                               0 (params-key-eq (m 'param-types) argtypes nargs)
+                               1 (if (= (m 'origin-template) null)
+                                   (params-type-eq (m 'param-types) argtypes nargs)
+                                   0)
+                               (params-accept-args (m 'param-types)
+                                                   argtypes
+                                                   nargs
+                                                   (!= (m 'origin-template) null)))
+                         0)
+                     (= (method-is-want-stamped m) 0))
           ; Stage 15 W9 item 35: two tier-0 matches that emit into DIFFERENT
           ; symbol spaces are two different functions, and this reference names
           ; both equally well. Reporting it here is the other half of allowing
@@ -1776,13 +1761,13 @@
           ; loop could keep silently taking the last one, and the honest split is
           ; R2 §8.2's — define freely, and answer at the ambiguous USE, which is
           ; the only place that knows which namespaces the asking file flattened.
-          ; A pair sharing a symbol space is one function declared twice (a file
-          ; importing its own `.nuch`), so it is not a choice at all.
-          (when (and (!= found null)
-                     (= (methods-share-symbol-space gg (unsafe/cast &Method found)
-                                                    m) 0))
-            (die-at line (ambiguous-method-message gg (unsafe/cast &Method found) m)))
-          (set! found (as ptr m)))))))
+              ; A pair sharing a symbol space is one function declared twice (a file
+            ; importing its own `.nuch`), so it is not a choice at all.
+            (when (and (!= found null)
+                       (= (methods-share-symbol-space g (unsafe/cast &Method found) m)
+                          0))
+              (die-at line (ambiguous-method-message g (unsafe/cast &Method found) m)))
+            (set! found (as ptr m))))))
     (when (!= found null) (return found))
     ; tier 1: bounded-generic templates.
     (let (cand:ptr null
@@ -1795,23 +1780,22 @@
           ; did not unify) — report the dedicated "cannot infer" diagnostic
           ; instead of the misleading "no matching method".
           infer-tyvar:Symbol (symbol-none)
-          bsaved:BindCall (bind-call-arm (gg 'name) line))
-      (dotimes (j (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (as &Method (invoke (gg 'methods) j:usize)))
-          (when (= (m 'kind) METHOD-GENERIC)
-            (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
-              (if (!= (generic-method-bind (as ptr m) argtypes nargs bound want arg-nodes) 0)
-                (if (!= (generic-constraints-ok (as ptr m) bound line) 0)
-                  (do (set! cand (as ptr m)) (set! cand-bound bound) (inc! ncand))
-                  (set! constraint-fail 1))
+          bsaved:BindCall (bind-call-arm (g 'name) line))
+      (doseq (m (g 'methods))
+        (when (= (m 'kind) METHOD-GENERIC)
+          (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
+            (if (!= (generic-method-bind (as ptr m) argtypes nargs bound want arg-nodes) 0)
+              (if (!= (generic-constraints-ok (as ptr m) bound line) 0)
+                (do (set! cand (as ptr m)) (set! cand-bound bound) (inc! ncand))
+                (set! constraint-fail 1))
                 ; Bind failed: if this template has a return-only tyvar, record
                 ; its name for the cannot-infer diagnostic.
-                (match (method-undetermined-tyvar (as ptr m))
-                  ((some ut) (when (symbol-none? infer-tyvar) (set! infer-tyvar ut)))
-                  (none 0)))))))
+              (match (method-undetermined-tyvar (as ptr m))
+                ((some ut) (when (symbol-none? infer-tyvar) (set! infer-tyvar ut)))
+                (none 0))))))
       (set! g-bind-call bsaved)
       (when (> ncand 1)
-        (die-at line (fstr "ambiguous generic match for '" (gg 'name) "'")))
+        (die-at line (fstr "ambiguous generic match for '" (g 'name) "'")))
       (when (= ncand 1)
         (return (generic-instantiate g cand cand-bound argtypes nargs line)))
       ; tier 2: widen / untyped-int-literal adaptation (§10.3). Concrete
@@ -1820,16 +1804,16 @@
       ; here against its tyvar-substituted parameter types.
       (let (wmethod:ptr null
             wbound:ptr null
-            bsaved2:BindCall (bind-call-arm (gg 'name) line)
+            bsaved2:BindCall (bind-call-arm (g 'name) line)
             r:i32 (generic-resolve-adapt-tier g argtypes arg-nodes nargs line
-                    (as &ptr &wmethod) (as &ptr &wbound) want))
+                                              (as &ptr &wmethod) (as &ptr &wbound) want))
         (set! g-bind-call bsaved2)
         (when (= r 3)
-          (die-at line (fstr "ambiguous overload for '" (gg 'name) "' under argument widening")))
+          (die-at line (fstr "ambiguous overload for '" (g 'name) "' under argument widening")))
         (when (= r 1) (return (unsafe/cast &Method wmethod)))
         (when (= r 2)
           (return (generic-instantiate g wmethod wbound
-                    (subst-param-types-bound wmethod wbound line) nargs line))))
+                                       (subst-param-types-bound wmethod wbound line) nargs line))))
       (set! @out-infer infer-tyvar)
       (set! @out-cfail constraint-fail)
       (return null))))
@@ -1840,32 +1824,31 @@
 ; simply uses its intrinsic seed. Shared by emit (call vs inline) and node-type
 ; (the overload's return type vs the intrinsic's) so the two cannot drift.
 (defn operator-user-resolve (g:?&Generic argtypes:ptr arg-nodes:ptr nargs:i32):?&Method
-  (let (gg:ptr:Generic g)
+  (when-some (gg g)
     (let (exact:?&Method (generic-find-method-exact g argtypes nargs))
       (when (!= exact null) (return exact)))
     ; An exact intrinsic outranks a widened user method, as in valid-resolve-type.
     (when (!= (builtin-op-result-type g argtypes nargs) null) (return null))
     (let (wcand:ptr null
           wn:i32 0)
-      (dotimes (k (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (as &Method (invoke (gg 'methods) k:usize)))
-          (when (and (= (m 'kind) METHOD-USER)
-                     (= (m 'has-rest) 0) (= (m 'num-params) nargs))
-            (let (ok:i32 1)
-              (dotimes (a nargs)
-                (let (is-lit:i32 0
-                      is-flit:i32 0)
-                  (when (!= arg-nodes null)
-                    (set! is-lit (arg-literal-flag (aref (unsafe/cast &ptr arg-nodes) a)))
+      (doseq (m (gg 'methods))
+        (when (and (= (m 'kind) METHOD-USER)
+                   (not (m 'has-rest)) (= (m 'num-params) nargs))
+          (let (ok:i32 1)
+            (dotimes (a nargs)
+              (let (is-lit:i32 0
+                    is-flit:i32 0)
+                (when (!= arg-nodes null)
+                  (set! is-lit (arg-literal-flag (aref (unsafe/cast &ptr arg-nodes) a)))
                     ; W2d: mutually exclusive, and node-is-float-literal
                     ; macroexpands a cell operand — skip the second walk when the
                     ; first already answered.
-                    (when (= is-lit 0)
-                      (set! is-flit (node-is-float-literal (aref (unsafe/cast &ptr arg-nodes) a)))))
-                  (when (= (arg-adapts (aref (unsafe/cast &ptr argtypes) a)
-                                       (aref (unsafe/cast &ptr (m 'param-types)) a) is-lit is-flit) 0)
-                    (set! ok 0))))
-              (when (!= ok 0) (set! wcand (as ptr m)) (inc! wn))))))
+                  (when (= is-lit 0)
+                    (set! is-flit (node-is-float-literal (aref (unsafe/cast &ptr arg-nodes) a)))))
+                (when (= (arg-adapts (aref (unsafe/cast &ptr argtypes) a)
+                                     (aref (unsafe/cast &ptr (m 'param-types)) a) is-lit is-flit) 0)
+                  (set! ok 0))))
+            (when (!= ok 0) (set! wcand (as ptr m)) (inc! wn)))))
       (when (= wn 1) (return wcand)))
     (return null)))
 
@@ -1960,13 +1943,13 @@
 
 ; Index of the `:where` marker in a (desugared) parameter list, or -1.
 (defn params-where-index (params-node:?&Node):i32
+  (when (= null params-node) (return -1))
   (let (nraw:i32 (node-len params-node))
-    (dotimes (i nraw)
+    (doseq-index (i e params-node)
       ; W5f: an empty list `()` among the params is a NULL node — never a
       ; `:where` marker, and not to be dereferenced. `marker-named?` is null-safe.
-      (let (e:?&Node (as ?&Node (node-at params-node i)))
-        (when (marker-named? e :where)
-          (return i))))
+      (when (marker-named? e :where)
+        (return i)))
     (return -1)))
 
 ; The bare function name from a defn name node, without parsing its return type
@@ -1977,17 +1960,16 @@
 ; `(n kind)` off it is what made `(defprotocol P ())` segfault.
 (defn defn-name-only (name-node:?&Node):Symbol
   (when (= name-node null) (return (symbol-none)))
-  (let (n:?&Node name-node)
-    (case (n 'kind)
-      NODE-SYM
+  (case (name-node 'kind)
+        NODE-SYM
         (let (nm:Symbol (symbol-none) tn:Symbol (symbol-none))
-          (split-typed (n 's) (as &Symbol &nm) (as &Symbol &tn))
+          (split-typed (name-node 's) (as &Symbol &nm) (as &Symbol &tn))
           (return nm))
-      NODE-LIST
-        (let (c:ptr:Node (node-first n))
+        NODE-LIST
+        (let (c:ptr:Node (node-first name-node))
           (when (= (node-kind (as ptr c)) NODE-SYM) (return (c 's))))
-      0)
-    (return (symbol-none))))
+        0)
+  (return (symbol-none)))
 
 ; The type node of a desugared binding `(name type)`, or null if untyped.
 (defn binding-type-node (bind-node:?&Node):?&Node
@@ -2776,7 +2758,7 @@
         (constraint-settle rec)
         ; A blanket name and `Valid` are not in the registry and never will be.
         (when (and (not (rec 'settled))
-                   (or (!= (blanket-lookup (rec 'proto)) 0) (= (rec 'proto) "Valid")))
+                   (or (blanket-lookup (rec 'proto)) (= (rec 'proto) "Valid")))
           (set! (rec 'settled) true))
         (set! (rec 'var) (vn 's))
         (conj constraints rec)
@@ -2875,7 +2857,7 @@
                            'param-types     null
                            'num-params      nparams
                            'ret-type        null
-                           'has-rest        0
+                           'has-rest        false
                            'variadic        0
                            'kind            METHOD-GENERIC
                            'ir-name         (symbol-none)
@@ -3500,8 +3482,8 @@
 ; ambiguous pool (the caller reports/ignores per its mode).
 (defn generic-resolve-adapt-tier (g:?&Generic argtypes:ptr arg-nodes:ptr nargs:i32 line:i32
                                       out-method:&ptr out-bound:&ptr want:?&Type):i32
-  (let (gg:ptr:Generic g
-        wmethod:ptr null
+  (when (= null g) (return 1))
+  (let (wmethod:ptr null
         wbound:ptr null
         wn:i32 0
         wcost:i32 0)
@@ -3509,42 +3491,40 @@
     ; stamped template instance (origin-template ≠ null) is skipped: it is a cache
     ; of its template, which competes below, so counting both would spuriously read
     ; as an ambiguous overload after the first widened call instantiates it.
-    (dotimes (k (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) k:usize)))
-        (when (and (= (m 'kind) METHOD-USER)
-                   (= (m 'origin-template) null)
-                   (= (m 'has-rest) 0) (= (m 'num-params) nargs))
-          (let (ok:i32 1)
-            (dotimes (a nargs)
-              (let (is-lit:i32 0
-                    is-flit:i32 0)
-                (when (!= arg-nodes null)
-                  (set! is-lit (arg-literal-flag (aref (unsafe/cast &ptr arg-nodes) a)))
-                  (when (= is-lit 0)
-                    (set! is-flit (node-is-float-literal (aref (unsafe/cast &ptr arg-nodes) a)))))
-                (when (= (arg-adapts (aref (unsafe/cast &ptr argtypes) a)
-                                     (aref (unsafe/cast &ptr (m 'param-types)) a) is-lit is-flit) 0)
-                  (set! ok 0))))
-            (when (!= ok 0)
-              (let (c:i32 0)
-                (dotimes (a nargs)
-                  (when (= (type-eq (aref (unsafe/cast &ptr argtypes) a)
-                                    (aref (unsafe/cast &ptr (m 'param-types)) a)) 0)
-                    (set! c (+ c 1))))
-                (cond (or (= wn 0) (< c wcost))
-                        (do (set! wmethod (as ptr m)) (set! wbound null) (set! wcost c) (set! wn 1))
-                      (= c wcost) (inc! wn))))))))
+    (doseq (m (g 'methods))
+      (when (and (= (m 'kind) METHOD-USER)
+                 (= (m 'origin-template) null)
+                 (not (m 'has-rest)) (= (m 'num-params) nargs))
+        (let (ok:i32 1)
+          (dotimes (a nargs)
+            (let (is-lit:i32 0
+                  is-flit:i32 0)
+              (when (!= arg-nodes null)
+                (set! is-lit (arg-literal-flag (aref (unsafe/cast &ptr arg-nodes) a)))
+                (when (= is-lit 0)
+                  (set! is-flit (node-is-float-literal (aref (unsafe/cast &ptr arg-nodes) a)))))
+              (when (= (arg-adapts (aref (unsafe/cast &ptr argtypes) a)
+                                   (aref (unsafe/cast &ptr (m 'param-types)) a) is-lit is-flit) 0)
+                (set! ok 0))))
+          (when (!= ok 0)
+            (let (c:i32 0)
+              (dotimes (a nargs)
+                (when (= (type-eq (aref (unsafe/cast &ptr argtypes) a)
+                                  (aref (unsafe/cast &ptr (m 'param-types)) a)) 0)
+                  (set! c (+ c 1))))
+              (cond (or (= wn 0) (< c wcost))
+                      (do (set! wmethod (as ptr m)) (set! wbound null) (set! wcost c) (set! wn 1))
+                      (= c wcost) (inc! wn)))))))
     ; METHOD-GENERIC (template) candidates reachable by receiver-bind + adaptation.
-    (dotimes (k (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) k:usize)))
-        (when (= (m 'kind) METHOD-GENERIC)
-          (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
-            (let (r:i32 (generic-method-bind-adapt (as ptr m) argtypes arg-nodes nargs bound line want))
-              (when (and (!= r 0) (!= (generic-constraints-ok (as ptr m) bound line) 0))
-                (let (c:i32 (- r 1))
-                  (cond (or (= wn 0) (< c wcost))
-                          (do (set! wmethod (as ptr m)) (set! wbound bound) (set! wcost c) (set! wn 1))
-                        (= c wcost) (inc! wn)))))))))
+    (doseq (m (g 'methods))
+      (when (= (m 'kind) METHOD-GENERIC)
+        (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes)))
+              r:i32 (generic-method-bind-adapt (as ptr m) argtypes arg-nodes nargs bound line want))
+          (when (and (!= r 0) (!= (generic-constraints-ok (as ptr m) bound line) 0))
+            (let (c:i32 (- r 1))
+              (cond (or (= wn 0) (< c wcost))
+                      (do (set! wmethod (as ptr m)) (set! wbound bound) (set! wcost c) (set! wn 1))
+                    (= c wcost) (inc! wn)))))))
     (when (> wn 1) (return 3))
     (when (= wn 0) (return 0))
     (set! @out-method wmethod)
@@ -3563,22 +3543,22 @@
         params-src:ptr (subst-tyvars-node (node-at form 2) tyvars spellings ntv)
         new-params:ptr null
         body-src:ptr (subst-tyvars-node
-                       (node-rest (node-rest (node-rest ff)))
-                       tyvars spellings ntv))
+                      (node-rest (node-rest (node-rest ff)))
+                      tyvars spellings ntv))
     (set! new-params (take-first-n params-src nparams line))
     (return (node-cons defn-sym
-              (node-cons name-node
-                (node-cons new-params body-src line) line) line))))
+                       (node-cons name-node
+                                  (node-cons new-params body-src line) line) line))))
 
 ; A stamp registers under the public key even when first asked for inside a
 ; `defn-`. In a file with no `ns`, the private key would file it under a generic
 ; that `defn-ir-name` never consults, and the definition would lose its mangled
 ; name (nuc-doom ISSUE-038). Its privacy is the template's, set by the caller.
 (defn stamp-register-method (fname:Symbol ret:?&Type param-types:ptr nparams:i32
-                             body:?&Node):&Method
+                                          body:?&Node):&Method
   (let (saved:i32 g-defining-private)
     (set! g-defining-private 0)
-    (let (m:&Method (generic-register-method fname ret param-types nparams 0 0 body))
+    (let (m:&Method (generic-register-method fname ret param-types nparams false 0 body))
       (set! g-defining-private saved)
       (return m))))
 
@@ -3591,6 +3571,7 @@
 ; wrote — and this runs at the call site, so resolving them as references asks the
 ; wrong file. `drain-mono-worklist` already arms the body's emission; the signature
 ; is parsed here, before the job is queued, and needed the same arm.
+
 (defn generic-instantiate (g:?&Generic m:?&Method bound:ptr argtypes:ptr nargs:i32 line:i32):&Method
   (let (saved:i32 g-type-key-ok)
     (set! g-type-key-ok 1)
@@ -3763,12 +3744,14 @@
 ; Does a colon spelling mention "Self" as a segment other than being exactly Self?
 (defn spelling-nests-self (s:Symbol):i32
   (when (= s "Self") (return 0))
-  (let (segs:ptr (split-colon-segments s 0))
-    (dotimes (i (node-len segs))
-      (let (seg:Symbol ((unsafe/cast &Node (node-at segs i)) 's)
+  (let (segs:&Node (split-colon-segments s 0))
+    (doseq (n segs)
+      (let (seg (n 's)
             run:usize (type-sigil-run seg))
         (when (or (= seg "Self")
-                  (and (> run 0) (= (strview-drop-bytes (symbol-as-view seg) run) "Self")))
+                  (and (> run 0)
+                       (= (-> seg symbol-as-view (strview-drop-bytes run))
+                          "Self")))
           (return 1)))))
   (return 0))
 
@@ -3783,9 +3766,9 @@
 
 ; Does colon spelling `s` name one of `names` in any segment, under any sigil?
 (defn spelling-mentions-any (s:Symbol names:ptr n:i32):bool
-  (let (segs:ptr (split-colon-segments s 0))
-    (dotimes (i (node-len segs))
-      (let (seg:Symbol ((unsafe/cast &Node (node-at segs i)) 's)
+  (let (segs:&Node (split-colon-segments s 0))
+    (doseq (nd segs)
+      (let (seg:Symbol (nd 's)
             run:usize (type-sigil-run seg))
         (when (> run 0) (set! seg (symbol-intern (strview-drop-bytes (symbol-as-view seg) run))))
         (when (>= (tyvar-index-of seg names n) 0) (return true)))))
@@ -3859,12 +3842,11 @@
 ; Resolve a call with at least one abstract argument against the protocol methods
 ; provided by the constraints on the call's tyvar arguments. Result type or null.
 (defn abstract-call-via-protocol (head:Symbol argtypes:ptr nargs:i32 m:&Method line:i32):ptr
-  (let (mm:&Method m)
-    (dotimes (ti (mm 'num-tyvars))
-      (let (tvname:Symbol (aref (unsafe/cast &Symbol (mm 'tyvars)) ti))
-        (dotimes (ci (mm 'num-constraints))
-          (let (crec:ref:Constraint (constraints-at (mm 'constraints) ci))
-           (when (= (crec 'var) tvname)
+  (dotimes (ti (m 'num-tyvars))
+    (let (tvname:Symbol (aref (unsafe/cast &Symbol (m 'tyvars)) ti))
+      (dotimes (ci (m 'num-constraints))
+        (let (crec:ref:Constraint (constraints-at (m 'constraints) ci))
+          (when (= (crec 'var) tvname)
             ; B2a: resolved in the file that WROTE it, so this is a key.
             (let (proto:ptr (protocol-lookup-ns (constraint-proto crec)))
               (when (!= proto null) ;TODO use Maybe
@@ -3878,60 +3860,58 @@
                                                     argtypes nargs sline))
                       (name-env-set here)
                       (set! g-mono-context ctx)
-                      (when (!= rt null) (return rt)))))))))))))
+                      (when (!= rt null) (return rt))))))))))))
   (return null))
 
 ; Resolve an abstract-argument call against another generic template whose own
 ; constraints are satisfied by the caller's tyvar constraints. Result type or null.
 (defn abstract-call-via-generic (head:Symbol argtypes:ptr nargs:i32 m:&Method line:i32):ptr
-  (let (g:ptr (generic-lookup head))
+  (let (g:?&Generic (generic-lookup head))
     (when (= g null) (return null))
-    (let (gg:&Generic (unsafe/cast &Generic g))
-      (dotimes (gi (unsafe/cast i32 (count (gg 'methods))))
-        (let (m2:&Method (as &Method (invoke (gg 'methods) gi:usize)))
-          (when (= (m2 'kind) METHOD-GENERIC)
-            (let (bound:ptr (arena-alloc (* (+ (m2 'num-tyvars) 1) (ptr-bytes))))
-              (when (!= (generic-method-bind (as ptr m2) argtypes nargs bound null null) 0)
-                (let (ok:i32 1)
-                  (dotimes (ci (m2 'num-constraints))
-                    (let (crec:ref:Constraint (constraints-at (m2 'constraints) ci)
-                          uidx:i32 (tyvar-index-of (crec 'var)
-                                                   (m2 'tyvars) (m2 'num-tyvars))
-                          proto:Symbol (constraint-proto crec)
-                          bt:ptr (aref (unsafe/cast &ptr bound) uidx))
-                      (if (!= (is-tyvar-type bt) 0)
-                        ; `Any` holds of every type, so the caller need not repeat it.
-                        (when (and (= (caller-has-constraint m (tyvar-type-name bt) proto) 0)
-                                   (!= proto "Any"))
-                          (set! ok 0))
-                        (when (= (conformance-lookup (type-spelling bt) proto) 0)
-                          (set! ok 0)))))
-                  (when (!= ok 0)
-                    ; result = m2's return spelling, its tyvars substituted by `bound`
-                    (let (rnode:ptr (defn-ret-node (m2 'body)))
-                      (when (= rnode null) (return ty-void))
-                      (when (= (-> rnode (unsafe/cast &Node _) (_ 'kind)) NODE-SYM)
-                        (let (ridx:i32 (tyvar-index-of (-> rnode (unsafe/cast &Node _) (_ 's))
-                                                       (m2 'tyvars) (m2 'num-tyvars)))
-                          (when (>= ridx 0) (return (aref (unsafe/cast &ptr bound) ridx)))))
+    (doseq (m2 (g 'methods))
+      (when (= (m2 'kind) METHOD-GENERIC)
+        (let (bound:ptr (arena-alloc (* (+ (m2 'num-tyvars) 1) (ptr-bytes))))
+          (when (!= (generic-method-bind (as ptr m2) argtypes nargs bound null null) 0)
+            (let (ok:i32 1)
+              (dotimes (ci (m2 'num-constraints))
+                (let (crec:ref:Constraint (constraints-at (m2 'constraints) ci)
+                      uidx:i32 (tyvar-index-of (crec 'var)
+                                               (m2 'tyvars) (m2 'num-tyvars))
+                      proto:Symbol (constraint-proto crec)
+                      bt:ptr (aref (unsafe/cast &ptr bound) uidx))
+                  (if (!= (is-tyvar-type bt) 0)
+                      ; `Any` holds of every type, so the caller need not repeat it.
+                    (when (and (= (caller-has-constraint m (tyvar-type-name bt) proto) 0)
+                               (!= proto "Any"))
+                      (set! ok 0))
+                    (when (= (conformance-lookup (type-spelling bt) proto) 0)
+                      (set! ok 0)))))
+              (when (!= ok 0)
+                  ; result = m2's return spelling, its tyvars substituted by `bound`
+                (let (rnode:ptr (defn-ret-node (m2 'body)))
+                  (when (= rnode null) (return ty-void))
+                  (when (= (-> rnode (unsafe/cast &Node _) (_ 'kind)) NODE-SYM)
+                    (let (ridx:i32 (tyvar-index-of (-> rnode (unsafe/cast &Node _) (_ 's))
+                                                   (m2 'tyvars) (m2 'num-tyvars)))
+                      (when (>= ridx 0) (return (aref (unsafe/cast &ptr bound) ridx)))))
                       ; A parametric return type — e.g. (Maybe T) — is a NODE-LIST
                       ; that still mentions the method's tyvars. Substitute each
                       ; tyvar with its bound concrete spelling before parsing, so
                       ; `(Maybe T)` with T:=ptr parses as `(Maybe ptr)` rather than
-                      ; failing with "unknown type: T".
-                      (let (ntv:i32 (m2 'num-tyvars)
-                            spellings:ptr (arena-alloc
-                                            (* (+ ntv 1) (ptr-bytes))))
+                    ; failing with "unknown type: T".
+                  (let (ntv:i32 (m2 'num-tyvars)
+                        spellings:ptr (arena-alloc
+                                       (* (+ ntv 1) (ptr-bytes))))
                         ; An abstract binding has no spelling: the result is an
-                        ; unowned placeholder, "some type" (`generic-sig-satisfied`).
-                        (dotimes (ai ntv)
-                          (when (!= (is-tyvar-type (aref (unsafe/cast &ptr bound) ai)) 0)
-                            (return (dry-parse-type))))
-                        (dotimes (si ntv)
-                          (set! (aref (unsafe/cast &Symbol spellings) si) (type-spelling (aref (unsafe/cast &ptr bound) si))))
-                        (return (parse-type-from-node
-                                  (subst-tyvars-node rnode (m2 'tyvars) spellings ntv)
-                                  line))))))))))))
+                      ; unowned placeholder, "some type" (`generic-sig-satisfied`).
+                    (dotimes (ai ntv)
+                      (when (!= (is-tyvar-type (aref (unsafe/cast &ptr bound) ai)) 0)
+                        (return (dry-parse-type))))
+                    (dotimes (si ntv)
+                      (set! (aref (unsafe/cast &Symbol spellings) si) (type-spelling (aref (unsafe/cast &ptr bound) si))))
+                    (return (parse-type-from-node
+                             (subst-tyvars-node rnode (m2 'tyvars) spellings ntv)
+                             line))))))))))
     (return null)))
 
 ; `?T` or `!T` in head position: a union literal over the sugared type.
@@ -4247,19 +4227,17 @@
 ; the worklist drain (so a body error surfaces at the defn, before any A1
 ; stamp-time error from instantiation).
 (defn check-generic-templates ():void
-  (dotimes (gi (unsafe/cast i32 (count g-generics)))
-    (let (gg:&Generic (as &Generic (invoke g-generics gi:usize)))
-      (dotimes (mi (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (as &Method (invoke (gg 'methods) mi:usize)))
-          (when (and (= (m 'kind) METHOD-GENERIC) (= (m 'checked) 0))
-            (set! (m 'checked) 1)
+  (doseq (gg g-generics)
+    (doseq (m (gg 'methods))
+      (when (and (= (m 'kind) METHOD-GENERIC) (= (m 'checked) 0))
+        (set! (m 'checked) 1)
             ; Receiver-inferred methods (nested tyvar receivers) defer body
             ; checking to stamp time; the abstract interface check only models
-            ; flat tyvar parameters.
-            (when (= (method-has-nested-tyvar m) 0)
-              (let (here:NameEnv (method-env-enter m))
-                (check-generic-template m)
-                (name-env-set here)))))))))
+          ; flat tyvar parameters.
+        (when (= (method-has-nested-tyvar m) 0)
+          (let (here:NameEnv (method-env-enter m))
+            (check-generic-template m)
+            (name-env-set here)))))))
 
 ; ============================================================
 ; Valid: inferred structural bounds (Stage 9 §10.2)
@@ -4331,34 +4309,32 @@
       (when (!= m null) (return (-> m (unsafe/cast &Method _) (_ 'ret-type)))))
     ; widen on a concrete user method
     (let (wcand:ptr null wn:i32 0)
-      (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-          (when (and (= (m 'kind) METHOD-USER)
-                     (and (= (m 'has-rest) 0) (= (m 'num-params) nargs)))
-            (let (ok:i32 1)
-              (dotimes (a nargs)
-                (let (is-lit:i32 0
-                      is-flit:i32 0)
-                  (when (!= arg-nodes null)
-                    (set! is-lit (arg-literal-flag (aref (unsafe/cast &ptr arg-nodes) a)))
+      (doseq (m (gg 'methods))
+        (when (and (= (m 'kind) METHOD-USER)
+                   (and (not (m 'has-rest)) (= (m 'num-params) nargs)))
+          (let (ok:i32 1)
+            (dotimes (a nargs)
+              (let (is-lit:i32 0
+                    is-flit:i32 0)
+                (when (!= arg-nodes null)
+                  (set! is-lit (arg-literal-flag (aref (unsafe/cast &ptr arg-nodes) a)))
                     ; W2d: mutually exclusive, and node-is-float-literal
                     ; macroexpands a cell operand — skip the second walk when the
                     ; first already answered.
-                    (when (= is-lit 0)
-                      (set! is-flit (node-is-float-literal (aref (unsafe/cast &ptr arg-nodes) a)))))
-                  (when (= (arg-adapts (aref (unsafe/cast &ptr argtypes) a)
-                                       (aref (unsafe/cast &ptr (m 'param-types)) a) is-lit is-flit) 0)
-                    (set! ok 0))))
-              (when (!= ok 0) (set! wcand (as ptr m)) (inc! wn))))))
+                  (when (= is-lit 0)
+                    (set! is-flit (node-is-float-literal (aref (unsafe/cast &ptr arg-nodes) a)))))
+                (when (= (arg-adapts (aref (unsafe/cast &ptr argtypes) a)
+                                     (aref (unsafe/cast &ptr (m 'param-types)) a) is-lit is-flit) 0)
+                  (set! ok 0))))
+            (when (!= ok 0) (set! wcand (as ptr m)) (inc! wn)))))
       (when (= wn 1) (return (-> wcand (unsafe/cast &Method _) (_ 'ret-type)))))
     ; bounded-generic template
-    (dotimes (j (unsafe/cast i32 (count (gg 'methods))))
-      (let (m:&Method (as &Method (invoke (gg 'methods) j:usize)))
-        (when (= (m 'kind) METHOD-GENERIC)
-          (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
-            (when (and (!= (generic-method-bind (as ptr m) argtypes nargs bound null arg-nodes) 0)
-                       (!= (generic-constraints-ok (as ptr m) bound line) 0))
-              (return (template-result-type (as ptr m) bound line)))))))
+    (doseq (m (gg 'methods))
+      (when (= (m 'kind) METHOD-GENERIC)
+        (let (bound:ptr (arena-alloc (* (+ (m 'num-tyvars) 1) (ptr-bytes))))
+          (when (and (!= (generic-method-bind (as ptr m) argtypes nargs bound null arg-nodes) 0)
+                     (!= (generic-constraints-ok (as ptr m) bound line) 0))
+            (return (template-result-type (as ptr m) bound line))))))
     (return null)))
 
 (defn valid-walk-children (n:?&Node scope:ref:Scope gname:Symbol cty:Symbol line:i32):void
@@ -4727,10 +4703,8 @@
 ; Is `name` one of the built-in blanket protocols (§10.1)? Blanket protocols have
 ; automatic conformance — no `extend` is written — so they are consulted before
 ; the nominal conformance registry.
-(defn blanket-lookup (name:Symbol):i32
-  (dotimes (i (unsafe/cast i32 (count g-blanket)))
-    (when (= (invoke g-blanket i:usize) name) (return 1)))
-  (return 0))
+(defn blanket-lookup (name:Symbol):bool
+  (contains? g-blanket name))
 
 ; Asked by the A2 pass, once every import has registered its protocols. A mere
 ; registry KEY (`geom/Show` under a `gx` prefix) is not a name its file may use.
@@ -4866,11 +4840,10 @@
 (defn conformance-find (tname:Symbol proto-name:Symbol):?&Conformance
   (set! tname (type-canon-name tname))
   (set! proto-name (protocol-canon-name proto-name))
-  (dotimes (i (unsafe/cast i32 (count g-conformances)))
-    (let (c:&Conformance (invoke g-conformances i:usize))
-      (when (and (= (c 'type-name) tname)
-                 (= (c 'proto-name) proto-name))
-        (return c))))
+  (doseq (c g-conformances)
+    (when (and (= (c 'type-name) tname)
+               (= (c 'proto-name) proto-name))
+      (return c)))
   (return null))
 
 ; A recorded conformance, or a written `extend` not reached yet (CQ-1a).
@@ -4923,26 +4896,26 @@
 ; Every written `(extend S (P …))` to a shape protocol. A root signature is
 ; prescanned before any imported `extend` registers.
 (defn prescan-shape-extends (forms:?&Node):void
-  (dotimes (i (node-len forms))
-    (let (f:?&Node (as ?&Node (node-at forms i)))
-      (when (and (= (node-kind f) NODE-LIST) (>= (node-len f) 3))
-        (let (h:?&Node (as ?&Node (node-at f 0))
-              s:?&Node (as ?&Node (node-at f 1))
-              p:?&Node (as ?&Node (node-at f 2)))
-          (when (and (= (node-kind h) NODE-SYM) (= (unsafe/cast &Node h) 'extend)
-                     (or (= (node-kind s) NODE-SYM) (= (node-kind s) NODE-LIST))
-                     (= (node-kind p) NODE-LIST))
-            (let (k:i32 (shape-index (dyn-proto-key (node-head-sym (as ptr p)))))
-              (when (>= k 0)
-                (let (e:&ShapeExtend (new ShapeExtend g-arena))
-                  (set-fields! e
-                               'subject (unsafe/cast &Node s)
-                               'proto   (unsafe/cast &Node p)
-                               'shape   k
-                               'ns      g-current-ns
-                               'path    g-source-path
-                               'imports g-file-imports)
-                  (conj g-shape-extends e))))))))))
+  (when (= null forms) (return))
+  (doseq (f forms)
+    (when (and (= (node-kind f) NODE-LIST) (>= (node-len f) 3))
+      (let (h:?&Node (as ?&Node (node-at f 0))
+            s:?&Node (as ?&Node (node-at f 1))
+            p:?&Node (as ?&Node (node-at f 2)))
+        (when (and (= (node-kind h) NODE-SYM) (= (unsafe/cast &Node h) 'extend)
+                   (or (= (node-kind s) NODE-SYM) (= (node-kind s) NODE-LIST))
+                   (= (node-kind p) NODE-LIST))
+          (let (k:i32 (shape-index (dyn-proto-key (node-head-sym (as ptr p)))))
+            (when (>= k 0)
+              (let (e:&ShapeExtend (new ShapeExtend g-arena))
+                (set-fields! e
+                  'subject (unsafe/cast &Node s)
+                  'proto   (unsafe/cast &Node p)
+                  'shape   k
+                  'ns      g-current-ns
+                  'path    g-source-path
+                  'imports g-file-imports)
+                (conj g-shape-extends e)))))))))
 
 ; C's arguments for `shape` from a written extend: a template's, with its type
 ; variables bound to the instance's arguments.
@@ -5032,25 +5005,25 @@
 
 ; Every `(extend Type P)` among `forms`; a template subject is left to its stamp.
 (defn prescan-extends (forms:?&Node):void
-  (dotimes (i (node-len forms))
-    (let (f:?&Node (as ?&Node (node-at forms i)))
-      (when (and (= (node-kind f) NODE-LIST) (>= (node-len f) 3))
-        (let (h:?&Node (as ?&Node (node-at f 0))
-              s:?&Node (as ?&Node (node-at f 1))
-              p:?&Node (as ?&Node (node-at f 2)))
-          (when (and (= (node-kind h) NODE-SYM) (= (unsafe/cast &Node h) 'extend)
-                     (= (node-kind s) NODE-SYM)
-                     (not (symbol-contains-byte ((unsafe/cast &Node s) 's) 58))
-                     (or (= (node-kind p) NODE-SYM) (= (node-kind p) NODE-LIST)))
-            (let (pr:&ConformancePromise (new ConformancePromise g-arena))
-              (set-fields! pr
-                           'subject ((unsafe/cast &Node s) 's)
-                           'proto   p
-                           'ns      g-current-ns
-                           'path    g-source-path
-                           'imports g-file-imports
-                           'line    (node-line f 0))
-              (conj g-conf-promises pr))))))))
+  (when (= null forms) (return))
+  (doseq (f forms)
+    (when (and (= (node-kind f) NODE-LIST) (>= (node-len f) 3))
+      (let (h:?&Node (as ?&Node (node-at f 0))
+            s:?&Node (as ?&Node (node-at f 1))
+            p:?&Node (as ?&Node (node-at f 2)))
+        (when (and (= (node-kind h) NODE-SYM) (= (unsafe/cast &Node h) 'extend)
+                   (= (node-kind s) NODE-SYM)
+                   (not (symbol-contains-byte ((unsafe/cast &Node s) 's) 58))
+                   (or (= (node-kind p) NODE-SYM) (= (node-kind p) NODE-LIST)))
+          (let (pr:&ConformancePromise (new ConformancePromise g-arena))
+            (set-fields! pr
+              'subject ((unsafe/cast &Node s) 's)
+              'proto   p
+              'ns      g-current-ns
+              'path    g-source-path
+              'imports g-file-imports
+              'line    (node-line f 0))
+            (conj g-conf-promises pr)))))))
 
 (defn promise-resolve (pr:&ConformancePromise):void
   (when (pr 'resolved) (return))
@@ -5146,12 +5119,11 @@
   ; note): both halves namespaced since B3′.
   (set! tname (type-canon-name tname))
   (set! proto-name (protocol-canon-name proto-name))
-  (dotimes (i (unsafe/cast i32 (count g-conformances)))
-    (let (c:&Conformance (invoke g-conformances i:usize))
-      (when (and (= (c 'type-name) tname)
-                 (= (c 'proto-name) proto-name))
-        (set! (aref (unsafe/cast &i32 out-nargs) 0) (conf-args-count (c 'args)))
-        (return (c 'args)))))
+  (doseq (c g-conformances)
+    (when (and (= (c 'type-name) tname)
+               (= (c 'proto-name) proto-name))
+      (set! (aref (unsafe/cast &i32 out-nargs) 0) (conf-args-count (c 'args)))
+      (return (c 'args))))
   (set! (aref (unsafe/cast &i32 out-nargs) 0) 0)
   (return null))
 
@@ -5194,21 +5166,20 @@
       (let (v:&(Vector Symbol) (new (Vector Symbol) g-arena))
         (dotimes (i nargs) (conj v (aref (unsafe/cast &Symbol args) i)))
         (set! av v)))
-    (dotimes (i (unsafe/cast i32 (count g-conformances)))
-      (let (c:&Conformance (invoke g-conformances i:usize))
-        (when (and (= (c 'type-name) tname) (= (c 'proto-name) proto-name))
+    (doseq (c g-conformances)
+      (when (and (= (c 'type-name) tname) (= (c 'proto-name) proto-name))
           ; Incoming call supplies no args → nothing to add or check; keep as-is.
-          (when (= nargs 0) (return))
+        (when (= nargs 0) (return))
           ; Existing record has no retained args → upgrade it in place.
-          (when (= (c 'args) null)
-            (set! (c 'args) av)
-            (return))
+        (when (= (c 'args) null)
+          (set! (c 'args) av)
+          (return))
           ; Both sides carry args: they must agree, else it is a coherence error.
-          (when (= (conformance-args-eq (c 'args) av) 0)
-            (die-at line
-              (fstr "type '" (key-display tname line) "' re-extends protocol '" proto-name
-                    "' with different associated arguments")))
-          (return))))
+        (when (= (conformance-args-eq (c 'args) av) 0)
+          (die-at line
+                  (fstr "type '" (key-display tname line) "' re-extends protocol '" proto-name
+                        "' with different associated arguments")))
+        (return)))
     (conformance-refuse-after-no tname proto-name line)
     (let (c:&Conformance (new Conformance g-arena))
       (set-fields! c
@@ -5226,15 +5197,13 @@
 ; derive-closure-conformance). The freshly-registered method whose emission is
 ; being decided has a null ir-name at the call site, so it is never self-counted.
 (defn derived-fwd-already-emitted (gen-name:Symbol mangled:Symbol):i32
-  (let (g:ptr (generic-lookup gen-name))
+  (let (g:?&Generic (generic-lookup gen-name))
     (when (= g null) (return 0))
-    (let (gg:&Generic (unsafe/cast &Generic g))
-      (dotimes (i (unsafe/cast i32 (count (gg 'methods))))
-        (let (m:&Method (as &Method (invoke (gg 'methods) i:usize)))
-          (when (and (not (symbol-none? (m 'ir-name)))
-                     (= (m 'ir-name) mangled))
-            (return 1))))
-      (return 0))))
+    (doseq (m (g 'methods))
+      (when (and (not (symbol-none? (m 'ir-name)))
+                 (= (m 'ir-name) mangled))
+        (return 1)))
+    (return 0)))
 
 (defn derive-closure-conformance (cvtype:?&Type proto:Symbol line:i32):i32
   ; Stage 15 B3′: a synthesis region — it substitutes `Self` with the concrete
@@ -5267,28 +5236,26 @@
   ; covers vfn/mfn/cfn closures uniformly; a hand-written struct with an `invoke`
   ; method that has NOT hand-extended the protocol would also derive (benign — if
     ; it HAD hand-extended, step 1 already returned 1).
-    (let (ig:ptr (generic-lookup (symbol-intern "invoke"))
+    (let (ig:?&Generic (generic-lookup (symbol-intern "invoke"))
           im:?&Method null)
     ; The invoke search only fires when an `invoke` generic exists (a program
     ; with closures); a bare `fn` in a closure-free program reaches the TY-FN
       ; synthesis below with im=null.
-      (when (!= ig null)
-        (let (igg:&Generic (unsafe/cast &Generic ig))
-          (dotimes (mi (unsafe/cast i32 (count (igg 'methods))))
-            (let (mm:&Method (as &Method (invoke (igg 'methods) mi:usize)))
-              (when (= (mm 'kind) METHOD-USER)
-                (let (self-ty:ptr (aref (unsafe/cast &ptr (mm 'param-types)) 0))
-                  (when (!= self-ty null)
-                    (let (st:&Type (unsafe/cast &Type self-ty))
-                      (when (and (= (st 'kind) TY-PTR)
-                                 (and (!= (st 'elem) null)
-                                      (= (st 'pkind) PTR-REF)))
-                        (let (et:&Type (unsafe/cast &Type (st 'elem)))
-                          (when (= (et 'kind) TY-STRUCT)
-                            (let (sd:&StructDef (unsafe/cast &StructDef (et 'sdef)))
-                              (when (and (!= (as ptr sd) null)
-                                         (= (sd 'name) cvspell))
-                                (set! im (as ptr mm)))))))))))))))
+      (when-some (igg ig)
+        (doseq (mm (igg 'methods))
+          (when (= (mm 'kind) METHOD-USER)
+            (let (self-ty:ptr (aref (unsafe/cast &ptr (mm 'param-types)) 0))
+              (when (!= self-ty null)
+                (let (st:&Type (unsafe/cast &Type self-ty))
+                  (when (and (= (st 'kind) TY-PTR)
+                             (and (!= (st 'elem) null)
+                                  (= (st 'pkind) PTR-REF)))
+                    (let (et:&Type (unsafe/cast &Type (st 'elem)))
+                      (when (= (et 'kind) TY-STRUCT)
+                        (let (sd:&StructDef (unsafe/cast &StructDef (et 'sdef)))
+                          (when (and (!= (as ptr sd) null)
+                                     (= (sd 'name) cvspell))
+                            (set! im (as ptr mm)))))))))))))
       ; Resolve the source method whose signature drives derivation. For a
       ; capturing closure that is the `invoke` method found above (call-style 0,
       ; forward by calling invoke on self). For a bare `fn` (TY-FN — no env, no
@@ -5316,7 +5283,7 @@
                              'num-params  total
                              'ret-type    (cv 'ret)
                              'kind        METHOD-USER
-                             'has-rest    0
+                             'has-rest    false
                              'variadic    0)
                 (set! imp-src (as ptr syn))
                 (set! call-style 1)))))
@@ -5440,7 +5407,7 @@
                     ; forwarder names are already unique.)
                     (let (newm:ref:Method
                             (generic-register-method @(sig 'name) (imp 'ret-type)
-                                                     mtypes total 0 0 defn-form)
+                                                     mtypes total false 0 defn-form)
                             already:i32 (derived-fwd-already-emitted @(sig 'name) mangled))
                       (set! (newm 'ir-name) mangled)
                       (fn-force-generic-mangled @(sig 'name))
@@ -5462,10 +5429,9 @@
 (defn proto-super-add (sub:Symbol super:Symbol):void
   (set! sub (protocol-canon-name sub))
   (set! super (protocol-canon-name super))
-  (dotimes (i (unsafe/cast i32 (count g-proto-supers)))
-    (let (e:&Conformance (invoke g-proto-supers i:usize))
-      (when (and (= (e 'type-name) sub) (= (e 'proto-name) super))
-        (return))))
+  (doseq (e g-proto-supers)
+    (when (and (= (e 'type-name) sub) (= (e 'proto-name) super))
+      (return)))
   (let (e:&Conformance (new Conformance g-arena))
     (set! (e 'type-name) sub)
     (set! (e 'proto-name) super)
@@ -5479,7 +5445,7 @@
         acc:String (make String)
         n:i32 0)
     (dotimes (i (node-len segs))
-      (let (seg:Symbol ((unsafe/cast &Node (node-at segs i)) 's))
+      (let (seg:Symbol ((node-at. segs i) 's))
         (when (!= n 0) (str-into &acc ":"))
         (str-into &acc (if (= seg "Self") typename seg))
         (inc! n)))
@@ -5813,7 +5779,7 @@
                        (!= (type-eq (-> um (unsafe/cast &Method _) (_ 'ret-type)) ret) 0)))
           (return 1))))
     (let (grt:ptr null)
-      (when (!= (generic-binds-for g ptypes nparams (as &ptr &grt) line null) 0)
+      (when (generic-binds-for g ptypes nparams (as &ptr &grt) line null)
         (when (= check-ret 0) (return 1))
         (when (or (= ret null) (and (!= grt null) (!= (type-eq grt ret) 0)))
           (return 1))))
@@ -6133,7 +6099,7 @@
   ; keeping the hot, byte-identical path untouched.
   ; A promised record (CQ-1a) still owes this check, so it falls through, once.
   (let (rec:?&Conformance (conformance-find typename proto-name))
-    (when (!= rec null)
+    (when (!= null rec)
       (if (rec 'promised)
         (set! (rec 'promised) false)
         (do
@@ -6145,8 +6111,8 @@
   ; recursion below passes an edge key. Either way this is a key lookup; the
   ; scope gate already fired at the reference. The raise stays as the backstop
   ; for the import-replay path (check=0 returns instead).
-  (let (proto:ptr (protocol-lookup-ns proto-name))
-    (when (= proto null)
+  (let (proto:?&Protocol (protocol-lookup-ns proto-name))
+    (when (= null proto)
       (when (!= check 0)
         (die-at line (fstr "extend: unknown protocol '" proto-name "'")))
       (return))
@@ -6159,10 +6125,9 @@
     (conformance-add typename proto-name pspellings npspellings line)
     ; Conforming to `proto-name` requires conforming to each declared super. The
     ; supers are plain (Self-only) protocols here, so they carry no extra params.
-    (dotimes (si (unsafe/cast i32 (count g-proto-supers)))
-      (let (e:&Conformance (invoke g-proto-supers si:usize))
-        (when (= (e 'type-name) proto-name)
-          (verify-conformance-params typename (e 'proto-name) null 0 line check))))))
+    (doseq (e g-proto-supers)
+      (when (= (e 'type-name) proto-name)
+        (verify-conformance-params typename (e 'proto-name) null 0 line check)))))
 
 ; Self-only conformance (the historical signature): plain protocols carry no
 ; extra parameters, so the bindings array is null.
@@ -6393,11 +6358,9 @@
 ; conformance recorded for `st`, recording the concrete per-instance conformance
 ; (and erroring, naming the missing method, if a required method does not resolve).
 (defn tmpl-conformance-check-instance (st:ptr iname:Symbol arg-spellings:ptr nargs:i32 line:i32):void
-  (dotimes (i (unsafe/cast i32 (count g-tmpl-conformances)))
-    (let (c:&TmplConformance (as &TmplConformance
-                                  (invoke g-tmpl-conformances i:usize)))
-      (when (= (c 'template) st)
-        (tmpl-conformance-check-one c st iname arg-spellings nargs line)))))
+  (doseq (c g-tmpl-conformances)
+    (when (= (c 'template) st)
+      (tmpl-conformance-check-one c st iname arg-spellings nargs line))))
 
 (defn origin-arg-spellings (args:ptr n:i32):ptr
   (let (out:ptr (arena-alloc (* (as i64 (if (> n 0) n 1)) (ptr-bytes))))
@@ -6413,12 +6376,11 @@
 ; The stamp-time hook's union twin, called from the union stamp.
 (defn tmpl-conformance-check-union (ut:ptr ud:&UnionDef line:i32):void
   (when (not (union-instance-keyed? ud)) (return))
-  (dotimes (i (unsafe/cast i32 (count g-tmpl-conformances)))
-    (let (c:&TmplConformance (as &TmplConformance (invoke g-tmpl-conformances i:usize)))
-      (when (= (c 'template) ut)
-        (tmpl-conformance-check-one c ut (type-spelling (union-instance-type ud))
-                                    (origin-arg-spellings (ud 'origin-args) (ud 'origin-nargs))
-                                    (ud 'origin-nargs) line)))))
+  (doseq (c g-tmpl-conformances)
+    (when (= (c 'template) ut)
+      (tmpl-conformance-check-one c ut (type-spelling (union-instance-type ud))
+                                  (origin-arg-spellings (ud 'origin-args) (ud 'origin-nargs))
+                                  (ud 'origin-nargs) line))))
 
 ; Retroactively check a newly-recorded template conformance against every
 ; instance of the template already stamped before the `extend` was processed
@@ -6431,16 +6393,15 @@
       (tmpl-conformance-check-one c st (type-spelling (union-instance-type u))
                                   (origin-arg-spellings (u 'origin-args) (u 'origin-nargs))
                                   (u 'origin-nargs) line)))
-  (dotimes (i (unsafe/cast i32 (count g-structs)))
-    (let (sd:&StructDef (as &StructDef (invoke g-structs i:usize)))
-      (when (= (sd 'origin-template) st)
-        (let (na:i32 (sd 'origin-nargs)
-              spell:ptr null)
-          (when (> na 0)
-            (set! spell (arena-alloc (* na (ptr-bytes))))
-            (dotimes (k na)
-              (set! (aref (unsafe/cast &Symbol spell) k) (stamp-arg-spelling (aref (unsafe/cast &ptr (sd 'origin-args)) k)))))
-          (tmpl-conformance-check-one c st (sd 'name) spell na line))))))
+  (doseq (sd g-structs)
+    (when (= (sd 'origin-template) st)
+      (let (na:i32 (sd 'origin-nargs)
+            spell:ptr null)
+        (when (> na 0)
+          (set! spell (arena-alloc (* na (ptr-bytes))))
+          (dotimes (k na)
+            (set! (aref (unsafe/cast &Symbol spell) k) (stamp-arg-spelling (aref (unsafe/cast &ptr (sd 'origin-args)) k)))))
+        (tmpl-conformance-check-one c st (sd 'name) spell na line)))))
 
 ; (extend Subject Protocol): post-prescan conformance check (§9.2/§10.3). When
 ; Subject is a *protocol*, this declares protocol inheritance (Subject requires
@@ -6777,7 +6738,7 @@
           (return))
         ; Extending to a blanket protocol (Any/Struct) is redundant — conformance
         ; is automatic and structural — so accept it as a no-op.
-        (when (and (!= (blanket-lookup proto-name) 0) (= proto-nargs 0)) (return))
+        (when (and (blanket-lookup proto-name) (= proto-nargs 0)) (return))
         (let (proto:?&Protocol proto-rec)
           (when (= proto null)
             (die-at (node-line (as ptr proto-node) (ff 'line))
@@ -7349,9 +7310,9 @@
     ; Then try METHOD-GENERIC (parametric match with tyvar substitution).
     (let (out-ret:ptr (arena-alloc (ptr-bytes))
           bsaved:BindCall (bind-call-arm h (node-line n 0))
-          bound:i32 (generic-binds-for g argtypes nargs (unsafe/cast &ptr out-ret) 0 arg-nodes))
+          bound:bool (generic-binds-for g argtypes nargs (unsafe/cast &ptr out-ret) 0 arg-nodes))
       (set! g-bind-call bsaved)
-      (when (!= bound 0)
+      (when bound
         (return (aref (unsafe/cast &ptr out-ret) 0))))
     ; Stage 14 LW-2: mirror emit's generic-resolve tier-2 so a widened
     ; template/plain call types correctly (the node-type↔emit lockstep).

@@ -767,7 +767,7 @@
             ; defined and linkable). `ir-fixed` because the producing unit
             ; already chose this symbol — see finalize-generics.
             (when (not (generic-has-c-method? fname link-ir))
-              (let (dm:ptr (generic-register-method fname ret ptypes nparams 0 is-va null))
+              (let (dm:ptr (generic-register-method fname ret ptypes nparams false is-va null))
                 (set! ((unsafe/cast &Method dm) 'ir-name) link-ir)
                 (set! ((unsafe/cast &Method dm) 'ir-fixed) 1)))
             (when (= m NUCH-REG)
@@ -837,7 +837,7 @@
           (die-at (ff 'line) "defmethod: missing return type"))
         (let (nparams:i32 (defn-params-count params-node)
               ptypes:ptr (defn-params-to-types params-node)
-              has-rest:i32 (defn-params-has-rest params-node))
+              has-rest:bool (defn-params-has-rest params-node))
           (when (!= mode NUCH-AFTER)
             (let (m:ptr (generic-register-method fname ret ptypes nparams has-rest 0 null))
               (defn-params-set-opt (as ?&Node params-node)

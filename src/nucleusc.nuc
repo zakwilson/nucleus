@@ -2894,7 +2894,7 @@
             pkey:Symbol (if (= p null) spelling (-> p (as &Protocol _) (_ 'name)))
             np:i32 (if (= p null) 0 (-> p (as &Protocol _) (_ 'num-params)))
             nargs:i32 (if app (- (node-len pn) 1) 0))
-        (when (and (= p null) (= (blanket-lookup spelling) 0))
+        (when (and (= p null) (not (blanket-lookup spelling)))
           (die-at line (protocol-ref-message
                          (fstr "conforms?: unknown protocol '" spelling "'") spelling)))
         (when (!= nargs np)
@@ -4605,7 +4605,7 @@
           (when (!= (ft 'variadic) 0)
             (die-at (node-line (as ptr fn-node) (cc 'line)) (fstr "defcast: '" (fn-node 's)
                                                                   "' must not be variadic")))
-          (when (!= (ft 'has-rest) 0)
+          (when (ft 'has-rest)
             (die-at (node-line (as ptr fn-node) (cc 'line)) (fstr "defcast: '" (fn-node 's)
                                                                   "' must not use :rest")))
           (let (param0:ptr ((field-at (ft 'params) 0) 'type))
@@ -8337,7 +8337,7 @@
   (when (= sig null) (return 1))
   (let (np:i32 (sig 'num-params))
     (when (!= (sig 'variadic) 0) (return (if (< nargs np) 0 1)))
-    (when (!= (sig 'has-rest) 0) (return (if (< nargs (- np 1)) 0 1)))
+    (when (sig 'has-rest) (return (if (< nargs (- np 1)) 0 1)))
     (when (!= (sig 'nopt) 0)
       (when (< nargs (- np (sig 'nopt))) (return 0))
       (return (if (> nargs np) 0 1)))
@@ -8359,7 +8359,7 @@
     (when (and (!= declared 0) (> nargs np))
       (die-at line (fstr subject ": expected " np " args, got " nargs
                          " -- declare a C variadic function with ':varargs'")))
-    (when (!= (sig 'has-rest) 0)
+    (when (sig 'has-rest)
       (die-at line
         (fstr subject ": expected at least " (- np 1) " args, got " nargs)))
     (when (!= (sig 'nopt) 0)
@@ -8841,7 +8841,7 @@
             (let (sidx:i32 (dyn-method-slot dbox (ss 'name)))
               (when (>= sidx 0)
                 (return (emit-dyn-forward dbox args nargs sidx scope (cc 'line))))))))
-      (when (and (= (ft0 'kind) TY-FN) (!= (ft0 'has-rest) 0))
+      (when (and (= (ft0 'kind) TY-FN) (ft0 'has-rest))
         (let (fixed:i32 (- (ft0 'num-params) 1))
           (when (< nargs fixed)
             (die-at (cc 'line)
@@ -8895,7 +8895,7 @@
       ; through silently). Two types that lower to the same IR string are still
       ; not compared at all: W9 item 34, open.
       (let (ncoerce:i32 (ft0 'num-params))
-        (when (!= (ft0 'has-rest) 0) (set! ncoerce (- (ft0 'num-params) 1)))
+        (when (ft0 'has-rest) (set! ncoerce (- (ft0 'num-params) 1)))
         (when (> ncoerce eff-nargs) (set! ncoerce eff-nargs))
         (dotimes (ci ncoerce)
           (coerce-call-argument (as &Val (unsafe/ptr+ (unsafe/cast &Val args) ci))
@@ -9344,7 +9344,7 @@
             (type-set-params ft param-types nparams)
             (set-fields! ft
                          'variadic     0
-                         'has-rest     0
+                         'has-rest     false
                          'nopt         0
                          'opt-defaults null)
             (let (irn:Symbol (defn-ir-name lifted param-types nparams ret))
@@ -9721,7 +9721,7 @@
         ; Register the method (METHOD-USER on the `invoke` generic) and assign a
         ; deterministic mangled ir-name. defn-ir-name finds this method at emit
         ; time and returns the same name, so the define and the call agree.
-        (let (newm:&Method (generic-register-method (symbol-intern "invoke") ret mtypes total 0 0 defn-form)
+        (let (newm:&Method (generic-register-method (symbol-intern "invoke") ret mtypes total false 0 defn-form)
               mangled:Symbol (mangle-fn-name (symbol-intern "") (symbol-intern "invoke") mtypes total))
           (set! (newm 'ir-name) mangled)
           ; Route `invoke` by argument type so the closure's `invoke` doesn't
@@ -9821,7 +9821,7 @@
       (set! (aref (unsafe/cast &ptr mtypes) 0) self-ptr-ty)
       ; Record the conformance so with-drop-method finds (Env, Drop).
       (conformance-add (sd 'name) (core-proto-key "Drop") null 0 line)
-      (let (newm:&Method (generic-register-method (symbol-intern "drop") ty-void mtypes 1 0 0 defn-form)
+      (let (newm:&Method (generic-register-method (symbol-intern "drop") ty-void mtypes 1 false 0 defn-form)
             mangled:Symbol (mangle-fn-name (symbol-intern "") (symbol-intern "drop") mtypes 1))
         (set! (newm 'ir-name) mangled)
         ; Route `drop` by argument type so the env's drop and each field type's
@@ -10851,7 +10851,7 @@
           (set! (recv 'elem) canon)
           (set! (recv 'pkind) PTR-REF)
           (set! (aref (unsafe/cast &ptr mtypes) 0) (as ptr recv))
-          (let (m:&Method (generic-register-method (symbol-intern "drop") ty-void mtypes 1 0 0 null))
+          (let (m:&Method (generic-register-method (symbol-intern "drop") ty-void mtypes 1 false 0 null))
             (set! (m 'ir-name) (symbol-intern "@__boxedfn_drop")))
           ; Route `drop` by argument type so the box drop and every other type's
           ; drop coexist without one re-binding the other's bare @drop symbol.
@@ -13673,7 +13673,7 @@
 (defn emit-resolved-call (n:?&Node scope:&Scope gname:Symbol m:&Method args:ptr nargs:i32 line:i32):&Val
   (let (ss:&Sym (new Sym g-arena))
     (when (and (!= (m 'param-types) null)
-               (= (m 'has-rest) 0)
+               (not (m 'has-rest))
                (= (m 'num-params) nargs))
       (let (ci:i32 0)
         (while (< ci nargs)
@@ -13689,7 +13689,7 @@
     ; a bare function pointer. Emit an alloca, store the fn ptr into it, and
     ; pass the slot's address so the callee's deref loads the right value.
     (when (and (!= (m 'param-types) null)
-               (= (m 'has-rest) 0)
+               (not (m 'has-rest))
                (= (m 'num-params) nargs))
           (dotimes (ci nargs)
             (let (slot:ptr (unsafe/ptr+ (unsafe/cast &Val args) ci)
@@ -13728,7 +13728,7 @@
 (defn generic-arg-target (g:&Generic nargs:i32 i:i32):?&Type
   (let (t:?&Type null)
     (doseq (m (g 'methods))
-      (when (or (!= (m 'kind) METHOD-USER) (!= (m 'has-rest) 0) (!= (m 'variadic) 0)
+      (when (or (!= (m 'kind) METHOD-USER) (m 'has-rest) (!= (m 'variadic) 0)
                 (and (!= (m 'fn-type) null) (!= (-> (m 'fn-type) (_ 'nopt)) 0)))
         (return null))
       (when (= (m 'num-params) nargs)
@@ -13809,7 +13809,7 @@
       (set! (aref (unsafe/cast &ptr ats) j)
             (if (= j i) null (node-type (node-at nn (+ j 1)) scope))))
     (doseq (m (g 'methods))
-      (when (and (= (m 'num-params) nargs) (= (m 'has-rest) 0) (= (m 'variadic) 0)
+      (when (and (= (m 'num-params) nargs) (not (m 'has-rest)) (= (m 'variadic) 0)
                  (= (as ptr (m 'origin-template)) null))
         (let (pt:?&Type (literal-arg-candidate m ats nn nargs i))
           (when (!= (lit-const-want (as ptr pt) ctmpl) null)
@@ -13828,7 +13828,7 @@
       (set! (aref (unsafe/cast &ptr ats) j)
             (if (= j i) null (node-type (node-at nn (+ j 1)) scope))))
     (doseq (m (g 'methods))
-      (when (and (= (m 'num-params) nargs) (= (m 'has-rest) 0) (= (m 'variadic) 0)
+      (when (and (= (m 'num-params) nargs) (not (m 'has-rest)) (= (m 'variadic) 0)
                  (= (as ptr (m 'origin-template)) null))
         (let (pt:?&Type (literal-arg-candidate m ats nn nargs i))
           (when (!= pt null)
@@ -18387,13 +18387,13 @@
                                  (cc 'line)))
         (let (
               raw-nparams:i32 (node-len params-node)
-              has-rest:i32 0
-              rest-idx:i32 -1
-              opt-idx:i32 -1
-              nopt:i32 0
-              va-at:i32 (varargs-marker-at (as ?&Node params-node))
-              va-name:Symbol (symbol-none)
-              is-va:i32 0)
+              has-rest:bool   false
+              rest-idx:i32    -1
+              opt-idx:i32     -1
+              nopt:i32        0
+              va-at:i32       (varargs-marker-at (as ?&Node params-node))
+              va-name:Symbol  (symbol-none)
+              is-va:i32       0)
           ; Scan for :rest and :optional. :rest must be second-to-last so the rest
           ; param itself is the trailing entry. :optional comes after all required
           ; params; everything after it (until end or :rest) is an optional spec.
@@ -18404,15 +18404,15 @@
               (when (marker-named? sp :rest)
                     (when (!= si (- raw-nparams 2))
                           (die-at (node-line (as ptr sp) (cc 'line)) "defn: :rest must be second-to-last param"))
-                    (when (!= has-rest 0)
+                    (when has-rest
                           (die-at (node-line (as ptr sp) (cc 'line)) "defn: multiple :rest in params"))
-                    (set! has-rest 1)
+                    (set! has-rest true)
                     (set! rest-idx si))
               (when (marker-named? sp :optional)
                     (when (!= opt-idx -1)
                           (die-at (node-line (as ptr sp) (cc 'line)) "defn: multiple :optional in params"))
                     (set! opt-idx si))))
-          (when (and (!= opt-idx -1) (!= has-rest 0))
+          (when (and (!= opt-idx -1) has-rest)
             (die-at ((unsafe/cast &Node (node-at params-node opt-idx)) 'line)
                     "defn: :optional cannot be combined with :rest"))
           (when (!= opt-idx -1)
@@ -18421,7 +18421,7 @@
                       "defn: :optional must be followed by at least one param"))
             (set! nopt (- (- raw-nparams 1) opt-idx)))
           (when (>= va-at 0)
-            (when (or (!= has-rest 0) (!= opt-idx -1))
+            (when (or has-rest (!= opt-idx -1))
               (die-at (cc 'line) "defn: :varargs cannot be combined with :rest or :optional"))
             (when (or (!= va-at (- raw-nparams 2))
                       (= (node-at params-node (+ va-at 1)) null)
@@ -18431,7 +18431,7 @@
             (set! is-va 1)
             (set! raw-nparams va-at))
           (let (nparams:i32 raw-nparams)
-            (when (!= has-rest 0) (set! nparams (- nparams 1)))
+            (when has-rest (set! nparams (- nparams 1)))
             (when (!= opt-idx -1) (set! nparams (- nparams 1)))
             (let (param-types:ptr null
                   param-names:ptr null
@@ -18446,7 +18446,7 @@
                     di:i32 0)
                 (while (< i raw-nparams)
                   (let (skip:i32 0)
-                    (when (and (!= has-rest 0) (= i rest-idx)) (set! skip 1))
+                    (when (and has-rest (= i rest-idx)) (set! skip 1))
                     (when (= i opt-idx) (set! skip 1))
                     (when (= skip 0)
                       (let (p:ptr (node-at params-node i)
@@ -18480,7 +18480,7 @@
                           ; The :rest parameter receives a Node* cons-list head.
                           ; The user's declared type annotates element type only;
                           ; the actual param is always ptr.
-                          (when (and (!= has-rest 0) (= di (- nparams 1)))
+                          (when (and has-rest (= di (- nparams 1)))
                             (set! pty ty-ptr))
                           (set! (aref (unsafe/cast &ptr param-types) di) pty)
                           (set! (aref (unsafe/cast &Symbol param-names) di) pname)
@@ -20160,7 +20160,7 @@
 
 ; Split a colon-separated symbol string into a flat list of SYM nodes, one per
 ; `chain-seg-at` segment: "ptr:Node" → (ptr Node), "ptr:ptr:Node" → (ptr ptr Node).
-(defn split-colon-segments (s:Symbol line:i32):ptr
+(defn split-colon-segments (s:Symbol line:i32):&Node
   (let (sv:StrView (symbol-as-view s)
         result:&Node (node-list-new line))
     ; CP-3: a binding name ending in ':' is a whitespace near-miss (e.g. `x: (T)`) —
@@ -20171,10 +20171,10 @@
     (let (seg:ChainSeg (chain-seg-at sv 0)
           more:bool true)
       (while more
-        (node-push result (as ptr (intern-node (symbol-intern (chain-seg-text sv seg)))))
+        (node-push result (intern-node (symbol-intern (chain-seg-text sv seg))))
         (set! more (seg 'colon))
         (when more (set! seg (chain-seg-next sv seg)))))
-    (return (as ptr (node-list-done result)))))
+    (return (node-list-done result))))
 
 ; Desugar a colon-typed symbol into a binding list:
 ;   "foo:int"        → (foo int)
@@ -20847,7 +20847,7 @@
                       (inc! fi)
                       (set! fcur (node-rest (unsafe/cast &Node fcur))))))
                 (generic-register-method (symbol-intern (fstr (name-node 's) "-" aname))
-                                         ret ptypes nf 0 0 null))))
+                                         ret ptypes nf false 0 null))))
           (set! cur (node-rest (unsafe/cast &Node cur))))))))
 
 ; Pre-scan a form list and forward-declare all defn signatures in g-globals.
@@ -20905,7 +20905,7 @@
             (when (!= ret null)
               (let (nparams:i32 (defn-params-count params-node)
                     ptypes:ptr (defn-params-to-types params-node)
-                    has-rest:i32 (defn-params-has-rest params-node))
+                    has-rest:bool (defn-params-has-rest params-node))
                 (when (= g-layout-defer 0)
                   (let (pm:ptr (generic-register-method fname ret ptypes nparams
                                  has-rest (if (>= (varargs-marker-at params-node) 0) 1 0)
@@ -22149,7 +22149,7 @@
           proto:?&Protocol (protocol-lookup ((unsafe/cast &Node pn) 's)))
       (when (symbol-contains-byte subject 58) (return false))
       (when (= proto null)
-        (return (= (blanket-lookup ((unsafe/cast &Node pn) 's)) 0)))
+        (return (not (blanket-lookup ((unsafe/cast &Node pn) 's)))))
       (when (!= (protocol-lookup subject) null) (return false))
       (when (= (tyname-resolvable subject) 0) (return true))
       (when (> (-> proto (as &Protocol _) (_ 'num-params)) 0) (return false))

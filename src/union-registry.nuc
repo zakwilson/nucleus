@@ -373,17 +373,12 @@
   (when (= name "ui16") (return (as ptr ty-ui16)))
   (when (= name "ui32") (return (as ptr ty-ui32)))
   (when (= name "ui64") (return (as ptr ty-ui64)))
-  ; Stage 11: pointer-sized integer aliases. usize is unsigned (size_t),
-  ; ssize is signed (ssize_t/ptrdiff_t). Size follows g-target-ptr-bytes.
   (when (= name "usize") (return (as ptr ty-usize)))
   (when (= name "ssize") (return (as ptr ty-ssize)))
   (when (= name "f32") (return (as ptr ty-f32)))
   (when (= name "f64") (return (as ptr ty-f64)))
   (when (= name "float") (return (as ptr ty-f32)))
   (when (= name "double") (return (as ptr ty-f64)))
-  ; Stage 16 FL-1: named for the REPRESENTATION, since C's `long double` is
-  ; f80 on x86-64/i386 and f128 on aarch64/riscv64 — the C spelling maps per
-  ; target (c-type-to-nucleus), these do not.
   (when (= name "f16") (return (as ptr ty-f16)))
   (when (= name "f80") (return (as ptr ty-f80)))
   (when (= name "f128") (return (as ptr ty-f128)))

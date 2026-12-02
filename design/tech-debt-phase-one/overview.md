@@ -31,6 +31,7 @@ todo:
 * dyn-sig-safety
 * struct-field-idx
 * qq-binder-slot
+* builtin-type-name
 
 ## Types to change
 
@@ -51,7 +52,22 @@ StrView Seq
 * resolve-map-closure
 * fn-make-invoke-method
 * boxedfn-canonical
+* split-colon-segments
+* abstract-call-via-protocol
+* abstract-call-via-generic
+* prescan-shape-extends
+* prescan-extends
 
 ## Eliminate arrays
 
 Use vectors most places
+
+## generic-find should not take maybe
+
+Most of the generic-find-* functions take ?&Generic; callers should ensure there's a &Generic
+
+## StrView as Coll/Seq
+
+## Investigate
+
+* constraints-at

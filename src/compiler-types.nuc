@@ -527,7 +527,7 @@
   (params ?&(Vector &Field))
   num-params:i32
   variadic:i32
-  has-rest:i32
+  has-rest:bool
   (elem (ptr Type))
   (sdef (ptr StructDef))
   ; --- Stage 8 additions ---
@@ -931,7 +931,7 @@
   param-types:ptr   ; ptr to array of ptr:Type (length num-params); null for intrinsic
   num-params:i32
   (ret-type ?&Type)  ; null for intrinsic
-  has-rest:i32
+  has-rest:bool
   variadic:i32
   kind:i32          ; one of MethodKind
   ; A METHOD-INTRINSIC or not-yet-mangled method has no ir-name, which is the
