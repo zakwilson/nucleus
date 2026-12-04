@@ -66,10 +66,7 @@
         ne:i32 0 sz:i32 0 tp:i32 0)
     (emit stream "%" (sdd 'ir-name) " = type " (if (!= packed 0) "<{ " "{ "))
     (dotimes (i (sdd 'num-fields))
-      (struct-walk sd i (as &i32 &el) (as &i32 &bt)
-                   (as &i32 &pad) (as &i32 &blob)
-                   (as &i32 &rs) (as &i32 &ne)
-                   (as &i32 &sz) (as &i32 &tp))
+      (struct-walk sd i &el &bt &pad &blob &rs &ne &sz &tp)
       ; PK-3: an `aligned(N)` gap is an element of its own, so the separator
       ; counts EMITTED elements rather than fields.
       (when (> pad 0)
@@ -351,28 +348,29 @@
 ; A struct or union name for a message. A stamped instance is printed from the
 ; origin its stamp recorded, not by its mangled registry name (`Vector.pPt`).
 (defn sdef-display (sd:?&StructDef):StrView
-  (let (s:ptr:StructDef sd
-        st:?&StructTemplate (s 'origin-template)
-        u:?&UnionDef (s 'udef))
+  (when (= null sd) (die-at 0 "called sdef-display on null"))
+  (let (st:?&StructTemplate (sd 'origin-template)
+        u:?&UnionDef (sd 'udef))
     (when (!= st null)
-      (return (template-app-display (st 'name) (s 'origin-args) (s 'origin-nargs))))
+      (return (template-app-display (st 'name) (sd 'origin-args) (sd 'origin-nargs))))
     (when (!= u null)
       (let (ut:?&UnionTemplate (u 'origin-template))
         (when (!= ut null)
           (return (template-app-display (ut 'name) (u 'origin-args) (u 'origin-nargs))))))
-    (let (nv:StrView (symbol-as-view (s 'name))
+    (let (nv:StrView (symbol-as-view (sd 'name))
           st?:bool (strview-has-prefix nv "__anon_struct_h"))
       (when (strview-has-prefix nv "__dyn")
-        (let (bx:Symbol (dyn-sdef-spelling (as ptr s)))
+        (let (bx:Symbol (dyn-sdef-spelling (as ptr sd)))
           (when (not (symbol-none? bx)) (return (symbol-as-view bx)))))
       (when (or st? (strview-has-prefix nv "__anon_union_h"))
-        (let ((acc String) (str-alloc g-arena (if st? "(struct" "(union")))
-          (dotimes (i (s 'num-fields))
-            (let (f:&Field (field-at (s 'fields) i))
-              (str-into acc " " (f 'name) ":" (type-display (f 'type)))))
-          (str-into acc ")")
-          (return (string-as-view acc))))
-      (return (display-key (s 'name))))))
+        (let (acc:String (str-alloc g-arena (if st? "(struct" "(union"))
+              fields (sd 'fields))
+          (when-some (flds fields)
+            (doseq (f flds)
+              (str-into acc " " (f 'name) ":" (type-display (f 'type))))
+            (str-into acc ")")
+            (return (string-as-view acc)))))
+      (return (display-key (sd 'name))))))
 
 ; A registry key for a message: a core library's names read bare, as written.
 (defn display-key (key:Symbol):StrView
@@ -404,13 +402,15 @@
 ; The pointer-kind spellings of docs/types.md; an elem-less pointer is `void*`.
 (defn ptr-type-display (pk:i32 e:?&Type):StrView
   (when (= e null)
-    (when (= pk PTR-MAYBE) (return "?ptr"))
-    (when (= pk PTR-ERRPTR) (return "!ptr"))
-    (return "ptr"))
-  (when (= pk PTR-RAW) (return (fstr "(ptr " (type-display e) ")")))
-  (when (= pk PTR-MAYBE) (return (fstr "?&" (type-display e))))
-  (when (= pk PTR-ERRPTR) (return (fstr "!&" (type-display e))))
-  (return (fstr "&" (type-display e))))
+    (return (case pk
+                  PTR-MAYBE "?ptr"
+                  PTR-ERRPTR "!ptr"
+                  "ptr")))
+  (case pk
+        PTR-RAW (fstr "(ptr " (type-display e) ")")
+        PTR-MAYBE (fstr "?&" (type-display e))
+        PTR-ERRPTR (fstr "!&" (type-display e))
+        (fstr "&" (type-display e))))
 
 ; Populate a StructDef's `fields` Vector from parallel name/type arrays and set
 ; the cached `num-fields` count. Names are already interned by the caller (the

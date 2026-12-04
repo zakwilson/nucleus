@@ -57,6 +57,7 @@ StrView Seq
 * abstract-call-via-generic
 * prescan-shape-extends
 * prescan-extends
+* template-app-display
 
 ## Eliminate arrays
 
@@ -71,3 +72,10 @@ Most of the generic-find-* functions take ?&Generic; callers should ensure there
 ## Investigate
 
 * constraints-at
+
+
+## Add features
+
+* doseq-multi for parallel sequences
+* get-in, field-in
+* with-match
