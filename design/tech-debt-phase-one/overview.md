@@ -32,6 +32,7 @@ todo:
 * struct-field-idx
 * qq-binder-slot
 * builtin-type-name
+* tool-lib-graph - concat-av
 
 ## Types to change
 
@@ -79,3 +80,5 @@ Most of the generic-find-* functions take ?&Generic; callers should ensure there
 * doseq-multi for parallel sequences
 * get-in, field-in
 * with-match
+
+## use nucleus.allocator

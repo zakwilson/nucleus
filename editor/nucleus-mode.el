@@ -93,7 +93,7 @@
     ("if" . 2) ("when" . 2) ("unless" . 2)
     ("for" . 2) ("dotimes" . 2) ("doseq" . 2) ("doseq-iter" . 2) ("doseq-index" . 2)
     ("into" . 2) ("into-iter" . 2) ("when-some" . 2) ("if-some" . 2)
-    ("macmap" . 2) ("defprotocol" . 2) ("set-fields!" . 2)
+    ("macmap" . 2) ("defprotocol" . 2) ("set-fields!" . 2) ("macrolet" . 2)
     )
   "Alist of form names to a body indent offset added to the column of the
 form's opening paren.  `let', `with', `match' and `cond' have dedicated
