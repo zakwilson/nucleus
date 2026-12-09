@@ -233,10 +233,10 @@
   (match (read-file-quiet (symbol-as-view path))
     (none (return null))
     ((some text)
-      (let (t:String text)
+      (with (t:String text)
         (match (read-all-with-macros (string-as-view &t) (read-macro-table-new))
-          ((err e) (drop &t) (return null))
-          ((ok forms) (drop &t) (return forms)))))))
+          ((err e)    (return null))
+          ((ok forms) (return forms)))))))
 
 (defn creq-hashmap-lit? (n:?&Node):bool
   (when (or (!= (node-kind (as ptr n)) NODE-LIST) (< (node-len n) 1)) (return false))
@@ -281,9 +281,8 @@
     (when (not (symbol-none? shipped)) (creq-table-load-file shipped table)))
   (match (xdg-config-home)
     ((ok d)
-      (let (dir:String d
-            p:Symbol (symbol-intern (fstr (string-as-view &dir) "/nucleus/c-packages.edn")))
-        (drop &dir)
+      (with (dir:String d
+             p:Symbol (symbol-intern (fstr (string-as-view &dir) "/nucleus/c-packages.edn")))
         (when (file-exists? (symbol-as-view p)) (creq-table-load-file p table))))
     ((err e) 0)))
 
@@ -298,9 +297,9 @@
                       headers:&(Vector Symbol) pins:&(Vector &CReq)):void
   (when (contains? seen path) (return))
   (conj seen path)
-  (let (forms:?&Node (creq-read-raw path)
-        save:Symbol g-source-path
-        next:(Vector Symbol) (make (Vector Symbol)))
+  (with (forms:?&Node (creq-read-raw path)
+         save:Symbol g-source-path
+         next:(Vector Symbol) (make (Vector Symbol)))
     (set! g-source-path path)
     (let (cur:?&Node forms)
       (while (> (node-len cur) 0)
@@ -328,8 +327,7 @@
         (set! cur (node-rest (unsafe/cast &Node cur)))))
     (set! g-source-path save)
     (doseq (sym &next)
-      (creq-walk-file sym seen reqs headers pins))
-    (drop &next)))
+      (creq-walk-file sym seen reqs headers pins))))
 
 ; `name`'s specs across every requirement, the bare name included, for one
 ; `pkg-config --exists` that checks them all.
@@ -465,7 +463,7 @@
         (sym-vec-add &picks (creq-spec-name pkg))))
     (when (> (count &headers) 0) (creq-table-load &table))
     (doseq (hd &headers)
-      (let (slot:(Vector &CReq) (make (Vector &CReq)))
+      (with (slot:(Vector &CReq) (make (Vector &CReq)))
         (doseq (r &reqs)
           (when (= (r 'header) hd)
             (dotimes (j (count (r 'libs))) (add-link-lib (invoke (r 'libs) j)))
@@ -482,18 +480,16 @@
               (doseq (lib (e 'libs))
                 (add-link-lib lib))
               (when (and (= (count &slot) 0) (e 'has-pkgs))
-                (let (adv:(Vector &CReq) (make (Vector &CReq)))
+                (with (adv:(Vector &CReq) (make (Vector &CReq)))
                   (conj &adv e)
                   (let (p:Symbol (creq-pick hd &adv false))
                     (when (not (symbol-none? p))
                       (sym-vec-add &picks p)
-                      (creq-record-pick hd (creq-pick-spec &adv p))))
-                  (drop &adv))))))
+                      (creq-record-pick hd (creq-pick-spec &adv p)))))))))
         (when (> (count &slot) 0)
           (let (p:Symbol (creq-pick hd &slot true))
             (sym-vec-add &picks p)
-            (creq-record-pick hd (creq-pick-spec &slot p))))
-        (drop &slot)))
+            (creq-record-pick hd (creq-pick-spec &slot p))))))
     (with (all:(Vector Symbol) (make (Vector Symbol)))
       (doseq (arg g-pkg-config-args)
         (sym-vec-add &all arg))
