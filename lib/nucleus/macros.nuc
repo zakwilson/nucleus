@@ -407,6 +407,14 @@
            ((some ~var-sym) (do ~@body))
            (none (set! ~done-sym 1)))))))
 
+(defmacro doseq-when (binding :rest body)
+  (let (var-sym:ptr (ast-at binding 0)
+        sequence:ptr (ast-at binding 1)
+        rebind-sym:ptr (gensym))
+    `(when-some (~rebind-sym ~sequence)
+       (doseq (~var-sym ~rebind-sym)
+         ~@body))))
+
 ; (into dest-coll src-coll IterType) — materialize one Coll into another.
 ;
 ; dest-coll is a (ref Collection) already declared and initialised; src-coll is

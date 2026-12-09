@@ -24012,7 +24012,7 @@
          stem:StrView          (link-name-letters (link-header-stem h)))
     (tool-header-holders h &held)
     (doseq (p &held)
-      (when (not (sym-vec-has? g-pkg-config-args (symbol-intern p)))
+      (when (not (contains? g-pkg-config-args (symbol-intern p)))
         (set! out (if (= (out 'len) 0) p (fstr out ", " p)))
         (when (= (link-name-letters p) stem)
           (set! named p)

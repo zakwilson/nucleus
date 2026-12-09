@@ -1572,8 +1572,8 @@
         (command-arg &c (fstr "--sysroot=" g-sysroot-override))))
     ; The user's `--cflag=`s ride every run, the host fallback included: they
     ; name the user's directories, not the target's.
-    (dotimes (j (unsafe/cast i32 (count g-cflags)))
-      (command-arg &c (symbol-as-view (invoke g-cflags j:usize))))
+    (doseq (cflag g-cflags)
+      (command-arg &c (symbol-as-view cflag)))
     (command-arg &c "-x")
     (command-arg &c "c")
     (when (not (symbol-none? header-path))
@@ -1593,8 +1593,8 @@
         (set! out (fstr out " --target=" g-target-triple)))
       (when (not (symbol-none? g-sysroot-override))
         (set! out (fstr out " --sysroot=" g-sysroot-override))))
-    (dotimes (j (unsafe/cast i32 (count g-cflags)))
-      (set! out (fstr out " " (invoke g-cflags j:usize))))
+    (doseq (cflag g-cflags)
+      (set! out (fstr out " " cflag)))
     (set! out (fstr out " -x c"))
     (when (not (symbol-none? header-path))
       (set! out (fstr out " -include " header-path)))
@@ -1805,10 +1805,10 @@
 ; `typedef struct Tag Name;` alias that was registered while Tag was still
 ; opaque. `alias-of` is the only link between the two registry entries.
 (defn struct-upgrade-aliases (tag:&StructDef):void
-  (dotimes (i (unsafe/cast i32 (count g-structs)))
-    (let (a:&StructDef (as &StructDef (invoke g-structs i:usize)))
-      (when (and (= (as ptr (a 'alias-of)) (as ptr tag)) (!= (a 'opaque) 0))
-        (cheader-adopt-shape a tag)))))
+  (doseq (sd g-structs)
+    (when (and (= (as ptr (sd 'alias-of)) (as ptr tag))
+               (!= (sd 'opaque) 0))
+      (cheader-adopt-shape sd tag))))
 
 ; Stage 15 W3a: register a C type whose name is known but whose layout is not —
 ; `struct Foo;` (a forward declaration) or the `Foo` of
@@ -3683,42 +3683,40 @@
     (set! g-cmacro-folding 1)
     (while (!= more 0)
       (set! more 0)
-      (dotimes (i (unsafe/cast i32 (count g-cmacros)))
-        (let (m:ref:CMacro (invoke g-cmacros i:usize))
-          (when (= (m 'folded) 0)
-            (let (ok:i32 1
-                  e:i64 0
-                  v:i64 0)
-              (set! v (c-cexpr-top g-cmacro-buf (m 'body-start) (m 'body-end)
-                                   (as &i64 &e) (as &i32 &ok)))
+      (doseq (m g-cmacros)
+        (when (= (m 'folded) 0)
+          (let (ok:i32 1
+                e:i64 0
+                v:i64 0)
+            (set! v (c-cexpr-top g-cmacro-buf (m 'body-start) (m 'body-end)
+                                 (as &i64 &e) (as &i32 &ok)))
               ; The body must consume itself: `3.14159` folds its leading `3` and
               ; stops at the `.`, which would register M_PI as 3.
-              (set! e (c-skip-ws g-cmacro-buf e (m 'body-end)))
-              (when (and (!= ok 0) (= e (m 'body-end)))
-                (set-fields! m
-                             'val    v
-                             'rank   g-cexpr-rank
-                             'folded 1)
-                (set! more 1)))))))
+            (set! e (c-skip-ws g-cmacro-buf e (m 'body-end)))
+            (when (and (!= ok 0) (= e (m 'body-end)))
+              (set-fields! m
+                'val    v
+                'rank   g-cexpr-rank
+                'folded 1)
+              (set! more 1))))))
     (set! g-cmacro-folding 0)
     (set! g-cheader-unrep-quiet save-quiet)))
 
 ; §3.1: names verbatim, predefines out, then the rules every imported constant
 ; follows (cheader-define-int-const).
 (defn cheader-macro-register ():void
-  (dotimes (i (unsafe/cast i32 (count g-cmacros)))
-    (let (m:ref:CMacro (invoke g-cmacros i:usize))
-      (if (!= (m 'folded) 0)
-        (when (not (contains? g-cmacro-baseline (m 'name)))
-          (let (pt:?&Type (cmacro-pointer-cast m))
-            (cond (= pt null) (cheader-define-int-const (m 'name) (m 'val))
-                  (or (= (m 'val) 0) (= (pt 'kind) TY-PTR)) (cheader-define-ptr-const (m 'name) pt (m 'val))
-                  true (cmacro-record-skip (m 'name) "casts a non-zero integer to a function pointer, which is not imported"))))
-        (let ((acc String) (str-alloc g-arena ""))
-          (if (cmacro-string m 0 &acc)
-            (when (not (contains? g-cmacro-baseline (m 'name)))
-              (cheader-define-str-const (m 'name) (symbol-intern (string-as-view &acc))))
-            (cmacro-record-skip (m 'name) "is a macro whose body does not fold to an integer constant or a string, which is not imported")))))))
+  (doseq (m g-cmacros)
+    (if (!= (m 'folded) 0)
+      (when (not (contains? g-cmacro-baseline (m 'name)))
+        (let (pt:?&Type (cmacro-pointer-cast m))
+          (cond (= pt null) (cheader-define-int-const (m 'name) (m 'val))
+                (or (= (m 'val) 0) (= (pt 'kind) TY-PTR)) (cheader-define-ptr-const (m 'name) pt (m 'val))
+                true (cmacro-record-skip (m 'name) "casts a non-zero integer to a function pointer, which is not imported"))))
+      (let ((acc String) (str-alloc g-arena ""))
+        (if (cmacro-string m 0 &acc)
+          (when (not (contains? g-cmacro-baseline (m 'name)))
+            (cheader-define-str-const (m 'name) (symbol-intern (string-as-view &acc))))
+          (cmacro-record-skip (m 'name) "is a macro whose body does not fold to an integer constant or a string, which is not imported"))))))
 
 ; A macro whose body is string literals and names of such macros, C's adjacent
 ; literals concatenated (nuc-lua ISSUE-012). An embedded NUL or a wide literal is not one.
@@ -3828,9 +3826,8 @@
     (when (or (= buf null) (!= status 0)) (return))
     (cheader-macro-reset)
     (cheader-macro-scan buf buf-len)
-    (dotimes (i (unsafe/cast i32 (count g-cmacros)))
-      (let (m:ref:CMacro (invoke g-cmacros i:usize))
-        (insert g-cmacro-baseline (m 'name))))
+    (doseq (m g-cmacros)
+      (insert g-cmacro-baseline (m 'name)))
     (cheader-macro-reset)))
 
 ; REPL only: `(cflag …)` moved what both caches took as fixed. The buffers
@@ -4192,25 +4189,25 @@
 ; keeps its path as written: there is no include search path to consult, and
 ; inventing one would be a guess (the C compiler needs a matching `-I`).
 (defn cheader-include-spelling (src:Symbol):StrView
-  (let (sv:StrView (symbol-as-view src)
-        selfv:StrView (symbol-as-view g-source-path)
-        base:i64 0
-        end:i64 (as i64 (symbol-len src))
-        selfbase:i64 0)
-    (dotimes (i (as i64 (symbol-len src)))
-      (when (= (symbol-byte-at src (as usize i)) 47) (set! base (+ i 1))))
+  (let (sv:StrView     (symbol-as-view src)
+        selfv:StrView  (symbol-as-view g-source-path)
+        base:usize     0
+        end:usize      (symbol-len src)
+        selfbase:usize 0)
+    (dotimes (i end)
+      (when (= (symbol-byte-at src i) 47) (set! base (+ i 1))))
     (if (!= (str-ends-with src ".nuch") 0)
       (set! end (- end 5))
       (when (!= (str-ends-with src ".nuc") 0) (set! end (- end 4))))
-    (dotimes (i (as i64 (symbol-len g-source-path)))
-      (when (= (symbol-byte-at g-source-path (as usize i)) 47) (set! selfbase (+ i 1))))
+    (dotimes (i (symbol-len g-source-path))
+      (when (= (symbol-byte-at g-source-path i) 47) (set! selfbase (+ i 1))))
     (when (or (!= selfbase base)
               (and (> base 0)
-                   (!= (strview-take-bytes sv (as usize base))
-                       (strview-take-bytes selfv (as usize base)))))
+                   (!= (strview-take-bytes sv base)
+                       (strview-take-bytes selfv base))))
       (set! base 0))
-    (return (fstr (strview-take-bytes (strview-drop-bytes sv (as usize base))
-                                      (as usize (- end base))) ".h"))))
+    (return (fstr (strview-take-bytes (strview-drop-bytes sv base)
+                                      (- end base)) ".h"))))
 
 ; Stage 16 (c-header-layout.md §6, the `--emit-cheader` item): a C typedef is
 ; rendered BARE — `struct off_t` names nothing — so without the header that
@@ -4504,9 +4501,8 @@
 (defvar g-cheader-inst-cur:?&CheaderInst null)
 
 (defn cheader-inst-find (sd:?&StructDef):?&CheaderInst
-  (dotimes (i (unsafe/cast i32 (count g-cheader-insts)))
-    (let (e:&CheaderInst (invoke g-cheader-insts i:usize))
-      (when (= (e 'sd) sd) (return e))))
+  (doseq (e g-cheader-insts)
+    (when (= (e 'sd) sd) (return e)))
   (return null))
 
 ; A struct-template instance as C: `struct Vector_ui8`, noted for definition.
@@ -4568,8 +4564,8 @@
 (defn cheader-inst-emit (e:&CheaderInst):void
   (when (e 'emitted) (return))
   (set! (e 'emitted) true)
-  (dotimes (i (unsafe/cast i32 (count (e 'deps))))
-    (cheader-inst-emit (invoke (e 'deps) i:usize)))
+  (doseq (d (e 'deps))
+    (cheader-inst-emit d))
   (emit g-hdr (e 'text)))
 
 ; A resolved type as a C declarator, for an instance's fields, which exist
@@ -4583,22 +4579,23 @@
       (return (fstr c " " name)))))
 
 (defn cheader-type-c (t:?&Type):StrView
-  (let (tt:ptr:Type t
-        k:i32 (tt 'kind))
+  (when (= null t) (die-at 0 "cheader-type-c called with null Type"))
+  (let (k:i32 (t 'kind))
     (when (= k TY-PTR)
-      (let (e:?&Type (tt 'elem))
+      (let (e:?&Type (t 'elem))
         (when (or (= e null) (= (e 'kind) TY-FN)) (return "void*"))
         (return (fstr (cheader-type-c e) "*"))))
     (when (or (= k TY-STRUCT) (= k TY-UNION))
-      (let (sd:ptr:StructDef (tt 'sdef))
+      (let (sd:ptr:StructDef (t 'sdef))
         (when (or (!= (sd 'origin-template) null) (!= (dyn-canonical (as ptr t)) null))
           (return (cheader-inst-c sd)))
         (let (nv:StrView (symbol-as-view (sd 'name)))
           (when (or (strview-has-prefix nv "__anon_struct_h") (strview-has-prefix nv "__anon_union_h"))
-            (let ((acc String) (str-alloc g-arena (if (= k TY-STRUCT) "struct { " "union { ")))
-              (dotimes (i (sd 'num-fields))
-                (let (f:&Field (field-at (sd 'fields) i))
-                  (str-into acc (cheader-type-c-decl (f 'type) (cheader-c-ident-view (f 'name))) "; ")))
+            (let (acc:String (str-alloc g-arena (if (= k TY-STRUCT) "struct { " "union { ")))
+              (doseq-when (f (sd 'fields))
+                (str-into acc
+                          (cheader-type-c-decl (f 'type) (cheader-c-ident-view (f 'name)))
+                          "; "))
               (str-into acc "}")
               (return (string-as-view acc)))))
         (cheader-note-sdef-file sd)
@@ -4848,7 +4845,7 @@
     ; one names an undefined tag. Refuse the WHOLE struct — dropping just the
     ; field would hand C a layout that silently disagrees with Nucleus.
     (dotimes (i nfields)
-      (let (why:StrView (cheader-field-no-c (node-at form (+ (+ i 2) nattrs))))
+      (let (why:StrView (cheader-field-no-c (node-at form (+ i 2 nattrs))))
         (when (> (strview-byte-len why) 0)
           ; Still declared, so a pointer to it in a signature names one type.
           (emit g-hdr "/* " name ": a field uses " why "; not exported */\nstruct " name ";\n")
@@ -5399,9 +5396,9 @@
 
 (defn cheader-c-string (s:Symbol):StrView
   (let (out:StrView "\"")
-    (dotimes (i (unsafe/cast i32 (symbol-len s)))
-      (let (b:i32 (symbol-byte-at s (as usize i))
-            one:StrView (strview-take-bytes (strview-drop-bytes (symbol-as-view s) (as usize i)) 1))
+    (dotimes (i (symbol-len s))
+      (let (b:i32 (symbol-byte-at s i)
+            one:StrView (strview-take-bytes (strview-drop-bytes (symbol-as-view s) i) 1))
         (cond
           (or (= b 34) (= b 92)) (set! out (fstr out "\\" one))
           (and (>= b 32) (< b 127)) (set! out (fstr out one))
@@ -5456,8 +5453,8 @@
 (defn cheader-sdef-no-c? (sd:(ptr StructDef)):bool
   (let (u:?&UnionDef (sd 'udef))
     (when (and (!= u null) (!= (u 'origin-template) null)) (return true)))
-  (dotimes (i (sd 'num-fields))
-    (when (cheader-type-no-c? ((field-at (sd 'fields) i) 'type)) (return true)))
+  (doseq-when (f (sd 'fields))
+    (when (cheader-type-no-c? (f 'type)) (return true)))
   (return false))
 
 (defn cheader-node-holds-no-c? (tn:ptr line:i32):bool

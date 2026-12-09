@@ -126,7 +126,7 @@
     (doseq (a g-link-args (VecIter Symbol))
       (let (av:StrView (symbol-as-view a))
         (when (and (not (strview-has-prefix av "-")) (file-exists? av)
-                   (not (sym-vec-has? &seen a)))
+                   (not (contains? &seen a)))
           (conj &seen a)
           (str-into &out " \\\n  ")
           (depfile-escape-into &out av))))
