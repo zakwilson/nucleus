@@ -4,6 +4,7 @@
 
 (import-use nucleus.string)
 (import-use nucleus.strview)
+(import-use nucleus.strview-str)
 (import-use nucleus.fmt)
 (import-use nucleus.intern)
 (import-use nucleus.vector)
@@ -28,7 +29,7 @@
 
 (defn missing-import-record (name:Symbol line:i32):void
   (when (symbol-none? g-missing-imports-path) (return))
-  (let (out:String (make String)
+  (let (out:String (make String) ; leaks, but we're exiting
         path:StrView (symbol-as-view g-missing-imports-path))
     (str-into &out "{:name ")
     (diag-write-string &out (symbol-as-view name))
@@ -37,11 +38,9 @@
     (str-into &out " :line " line "}\n")
     (match (file-create &path)
       ((ok f)
-        (let (fh:File f)
-          (match (write-str &fh (string-as-view &out)) ((ok) 0) ((err e) 0))
-          (drop &fh)))
+        (with (fh:File f)
+          (match (write-str &fh (string-as-view &out)) ((ok) 0) ((err e) 0))))
       ((err e) 0))
-    (drop &out)
     (exit 3)))
 
 ; ---------------------------------------------------------------------------
@@ -64,13 +63,11 @@
     (match (read-file-quiet tv)
       (none (return))
       ((some text)
-        (let (t:String text
-              paths:(Vector StrView) (make (Vector StrView)))
+        (with (t:String text
+               paths:(Vector StrView) (make (Vector StrView)))
           (depfile-paths (string-as-view &t) &paths)
           (doseq (p &paths (VecIter StrView))
-            (track-read p))
-          (drop &paths)
-          (drop &t))))
+            (track-read p)))))
     (match (remove-file tv) ((ok) 0) ((err e) 0))))
 
 ; A missing or unreadable file is none: clang may have failed before writing it.
@@ -78,9 +75,8 @@
   (match (file-open-read &path)
     ((err e) (return (none)))
     ((ok f)
-      (let (fh:File f
-            r:!String (file-read-to-string &fh))
-        (drop &fh)
+      (with (fh:File f
+             r:!String (file-read-to-string &fh))
         (match r
           ((ok s) (return (some s)))
           ((err e) (return (none))))))))
@@ -113,7 +109,8 @@
     (str-into &out ":")
     (dotimes (k (all 'len))
       (when (= (text-byte-at all (as i64 k)) 0)
-        (let (p:Symbol (symbol-intern (strview-take-bytes (strview-drop-bytes all start) (- k start))))
+        (let (p:Symbol (symbol-intern (strview-take-bytes (strview-drop-bytes all start)
+                                                          (- k start))))
           (set! start (+ k 1))
           (let (dup:bool false)
             (doseq (s &seen (VecIter Symbol))
@@ -158,9 +155,9 @@
 
 (defn list-imports-strings (out:&String key:StrView v:&(Vector Symbol)):void
   (str-into out " :" key " [")
-  (dotimes (i (count v))
+  (doseq-index (i s v)
     (when (> i 0) (str-into out " "))
-    (diag-write-string out (symbol-as-view (vg "list-imports-strings" v i))))
+    (diag-write-string out (symbol-as-view s)))
   (str-into out "]"))
 
 (defn list-imports-record (out:&String file:Symbol line:i32 head:Symbol name:?&Node path:Symbol

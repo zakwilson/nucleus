@@ -49,27 +49,22 @@
 ; build them (`(fstr "…" "\n  note: " …)`, 20-odd sites); splitting here is what
 ; gives the EDN form a `:notes` vector without touching any of them.
 (defn diag-note-start (s:StrView from:i64):i64
-  (let (n:i64 (as i64 (s 'len))
-        i:i64 from)
-    (while (< i n)
-      (when (and (= (text-byte-at s i) 10) (< (+ i 8) n)
-                 (= (text-byte-at s (+ i 1)) 32) (= (text-byte-at s (+ i 2)) 32)
-                 (= (text-byte-at s (+ i 3)) 110) (= (text-byte-at s (+ i 4)) 111)
-                 (= (text-byte-at s (+ i 5)) 116) (= (text-byte-at s (+ i 6)) 101)
-                 (= (text-byte-at s (+ i 7)) 58) (= (text-byte-at s (+ i 8)) 32))
-        (return i))
-      (set! i (+ i 1)))
-    (return n)))
+  (match (strview-sub-bytes s from (s 'len))
+    ((err e) (return (s 'len)))
+    ((ok sub) (if-some (found (strview-find sub &"\n  note: "))
+                (return (+ from found:i64))
+                (return (s 'len))))))
 
-(defn diag-hex-digit (v:i32):StrView
-  (let (digits:StrView "0123456789abcdef")
-    (return (strview (unsafe/ptr+ (digits 'data) (as i64 v)) 1))))
+(defn diag-hex-digit (v:ui8):StrView
+  (match (strview-sub-bytes &"0123456789abcdef" v (+ 1 v))
+    ((err e) (die-at 0 "diag-hex-digit OOB (can't happen)"))
+    ((ok found) (return found))))
 
 ; An EDN string, escaped as lib/edn's `edn-write-string` does; src/ cannot import
 ; lib/edn (design/stage22-edn/test-records.md §1).
 (defn diag-write-string (out:&String sv:StrView):void
   (str-into out "\"")
-  (let (n:i64 (as i64 (sv 'len))
+    (let (n:i64 (as i64 (sv 'len))
         i:i64 0)
     (while (< i n)
       (let (c:i32 (text-byte-at sv i))

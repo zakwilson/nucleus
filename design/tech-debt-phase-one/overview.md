@@ -33,6 +33,17 @@ todo:
 * qq-binder-slot
 * builtin-type-name
 * tool-lib-graph - concat-av
+* depfile-escape-into
+
+
+(defn depfile-escape-into-new (out:&String p:StrView):void
+  (let (ci (chars p))
+    (doseq-iter (c ci)
+      (case c
+            (char "\\") (str-into out "\\ ")
+            (char "#")  (str-into out "\\#")
+            (char "$")  (str-into out "$$")
+            (string-push-char out c)))))
 
 ## Types to change
 
